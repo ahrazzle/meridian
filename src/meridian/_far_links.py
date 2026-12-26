@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 
-import torch
+from . import _arrays as xp
 
 from ._edge_storage import _VIEWS
 from ._graph_cuda import _FIRST_LISTS, _squared_distances
@@ -102,9 +102,9 @@ def level_sizes(N: int, k: int) -> tuple[int, int]:
 class FarLinks:
     """X: rows in the order of their inverted lists; lists: the list of every row."""
 
-    @torch.no_grad()
-    def __init__(self, X, lists: torch.Tensor, k: int, *, seed: int, patch: torch.Tensor | None = None,
-                 stretch: torch.Tensor | None = None, defer_reverse: bool = False):
+    @xp.no_grad()
+    def __init__(self, X, lists: xp.Tensor, k: int, *, seed: int, patch: xp.Tensor | None = None,
+                 stretch: xp.Tensor | None = None, defer_reverse: bool = False):
         (N, D), dev = X.shape, X.device
         self.N, self.k = N, k
         self.high = None
@@ -114,11 +114,11 @@ class FarLinks:
         if self.s > 64:
             raise ValueError(f"FarLinks supports at most s=64 links per level (got s={self.s} for N={N}, k={k})")
         s = self.s
-        self.to = torch.empty((N, self.levels * s), device=dev, dtype=torch.int32)
-        size = torch.bincount(lists)
-        start = torch.zeros(len(size) + 1, device=dev, dtype=torch.int32)
+        self.to = xp.empty((N, self.levels * s), device=dev, dtype=xp.int32)
+        size = xp.bincount(lists)
+        start = xp.zeros(len(size) + 1, device=dev, dtype=xp.int32)
         start[1:] = size.cumsum(0)
-        center = torch.zeros((len(size), D), device=dev, dtype=torch.float64)
+        center = xp.zeros((len(size), D), device=dev, dtype=xp.float64)
         step = max(1, (1 << 25) // D)
         for a in range(0, N, step):
             center.index_add_(0, lists[a:a + step], X[a:a + step].double())
@@ -126,19 +126,19 @@ class FarLinks:
         n_near = min(len(size), _FIRST_LISTS + 4 * math.ceil(_ENOUGH * self.reach * len(size) / N))
         n_patch, stretch2 = 0, None
         if stretch is not None:
-            n_patch, stretch2, patch = len(stretch), stretch.float().square().contiguous(), patch.to(torch.int32)
-            of_list = torch.bincount(lists * n_patch + patch, minlength=len(size) * n_patch).view(-1, n_patch).argmax(1)
+            n_patch, stretch2, patch = len(stretch), stretch.float().square().contiguous(), patch.to(xp.int32)
+            of_list = xp.bincount(lists * n_patch + patch, minlength=len(size) * n_patch).view(-1, n_patch).argmax(1)
         near = []
         for a, d2 in _squared_distances(center, center):
             if stretch is not None:
                 d2 *= stretch2[of_list[a:a + len(d2)]][:, of_list]
-            near.append(d2.masked_fill_(size == 0, float("inf")).topk(n_near, largest=False).indices.to(torch.int32))
-        near = torch.cat(near)
-        ticket = torch.randperm(N, generator=torch.Generator(device=dev).manual_seed(int(seed) + 41), device=dev)
+            near.append(d2.masked_fill_(size == 0, float("inf")).topk(n_near, largest=False).indices.to(xp.int32))
+        near = xp.cat(near)
+        ticket = xp.randperm(N, generator=xp.Generator(device=dev).manual_seed(int(seed) + 41), device=dev)
         member = (lists * N + ticket).argsort()
         if dev.type == "cuda" and stretch is None:
             from ._tickets import mates
-            table_t = (lists.to(torch.int32), start, near.contiguous(), member.to(torch.int32), ticket[member].to(torch.int32))
+            table_t = (lists.to(xp.int32), start, near.contiguous(), member.to(xp.int32), ticket[member].to(xp.int32))
             del member, ticket
             lvl_specs = []
             for l in range(1, self.levels + 1):
@@ -149,8 +149,8 @@ class FarLinks:
         else:
             from ._affine import AffineRows
             X_dense = X[:N] if isinstance(X, AffineRows) else X
-            table = (lists.to(torch.int32), start, near.contiguous(), member.to(torch.int32), ticket[member].to(torch.int32),
-                     ticket.to(torch.int32), None if stretch is None else patch, stretch2)
+            table = (lists.to(xp.int32), start, near.contiguous(), member.to(xp.int32), ticket[member].to(xp.int32),
+                     ticket.to(xp.int32), None if stretch is None else patch, stretch2)
             del member, ticket
             for l in range(1, self.levels + 1):
                 rows = 4.0 * k * _STEP ** l
@@ -164,21 +164,21 @@ class FarLinks:
 
     def _reverse(self, step: int = 1 << 24) -> None:
         N, m, to = self.N, self.to.shape[1], self.to.view(-1)
-        count = torch.zeros(N, device=to.device, dtype=torch.int64)
+        count = xp.zeros(N, device=to.device, dtype=xp.int64)
         for a in range(0, len(to), step):
-            count += torch.bincount(to[a:a + step], minlength=N)
-        self.ptr = torch.zeros(N + 1, device=to.device, dtype=torch.int64)
+            count += xp.bincount(to[a:a + step], minlength=N)
+        self.ptr = xp.zeros(N + 1, device=to.device, dtype=xp.int64)
         self.ptr[1:] = count.cumsum(0)
-        self.rev = torch.empty(len(to), device=to.device, dtype=torch.int32)
-        self.rev_level = torch.empty(len(to), device=to.device, dtype=torch.uint8)
+        self.rev = xp.empty(len(to), device=to.device, dtype=xp.int32)
+        self.rev_level = xp.empty(len(to), device=to.device, dtype=xp.uint8)
         j0 = 0
         while j0 < N:
-            j1 = min(N, max(int(torch.searchsorted(self.ptr, self.ptr[j0] + step, right=True)) - 1, j0 + 1))
-            e = torch.cat([((to[a:a + step] >= j0) & (to[a:a + step] < j1)).nonzero().squeeze(1) + a for a in range(0, len(to), step)])
+            j1 = min(N, max(int(xp.searchsorted(self.ptr, self.ptr[j0] + step, right=True)) - 1, j0 + 1))
+            e = xp.cat([((to[a:a + step] >= j0) & (to[a:a + step] < j1)).nonzero().squeeze(1) + a for a in range(0, len(to), step)])
             e = e[to[e].argsort(stable=True)]
             a = int(self.ptr[j0])
-            self.rev[a:a + len(e)] = torch.div(e, m, rounding_mode="floor").to(torch.int32)
-            self.rev_level[a:a + len(e)] = torch.div(e % m, self.s, rounding_mode="floor").to(torch.uint8)
+            self.rev[a:a + len(e)] = xp.div(e, m, rounding_mode="floor").to(xp.int32)
+            self.rev_level[a:a + len(e)] = xp.div(e % m, self.s, rounding_mode="floor").to(xp.uint8)
             j0 = j1
 
     def compact(self) -> None:
@@ -189,7 +189,7 @@ class FarLinks:
             self.rev[a:a + step].bitwise_or_(self.rev_level[a:a + step].int() << 24)
         self.rev_level = None
         if self.N > 1 << 16:
-            self.high = torch.empty_like(self.to, dtype=torch.uint8)
+            self.high = xp.empty_like(self.to, dtype=xp.uint8)
             for a in range(0, len(self.to), step // self.to.shape[1]):
                 end = a + step // self.to.shape[1]
                 self.high[a:end] = self.to[a:end] >> 16
@@ -201,7 +201,7 @@ class FarLinks:
     def select(self, row, column):
         if hasattr(self, "blocks"):
             from ._edge_storage import _run
-            ids = torch.empty_like(row, dtype=torch.int32)
+            ids = xp.empty_like(row, dtype=xp.int32)
             _run(b"select_rows", (self.to, self.rev_level, None, None, row.int().contiguous(),
                                  column.long().contiguous(), ids), (len(row), self.to.shape[1]), len(row))
             return ids
@@ -225,9 +225,9 @@ class FarLinks:
         full = _W_SCALE * math.log(_STEP, 4.0)
         return [(full * min(max(math.log(r / count, _STEP), 0.0), 1.0), math.sqrt(r / count)) for r in reach]
 
-    def attract(self, Y: torch.Tensor, weights: list[float], out: torch.Tensor, mass: torch.Tensor | None = None, widths: list[float] | None = None) -> None:
-        w = torch.tensor(weights, device=Y.device, dtype=torch.float32)
-        w2 = torch.ones_like(w) if widths is None else torch.tensor(widths, device=Y.device, dtype=torch.float32).square_()
+    def attract(self, Y: xp.Tensor, weights: list[float], out: xp.Tensor, mass: xp.Tensor | None = None, widths: list[float] | None = None) -> None:
+        w = xp.tensor(weights, device=Y.device, dtype=xp.float32)
+        w2 = xp.ones_like(w) if widths is None else xp.tensor(widths, device=Y.device, dtype=xp.float32).square_()
         if Y.device.type == "cuda":
             active = [i for i, w_i in enumerate(weights) if w_i != 0.0]
             first = active[0] * self.s if active else 0

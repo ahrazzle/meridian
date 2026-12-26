@@ -298,12 +298,12 @@ def test_diagnostics_with_a_single_neighbour(options):
 
 
 @cuda
-def test_a_reference_too_large_for_the_card_is_searched_on_the_cpu(monkeypatch):
+def test_a_reference_too_large_for_the_card_is_searched_on_the_cpu(monkeypatch, cuda_budget):
     X, _ = _curves(5000)
     m = MERIDIAN(device="cuda", seed=0, atlas_size=1500).fit(X[:4500])
     on_gpu = m.transform(X[4500:])
     m._dev_cache = None
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a: (1 << 20, 1 << 30))
+    cuda_budget("mem_get_info", lambda *a: (1 << 20, 1 << 30))
     torch.cuda.empty_cache()
     with pytest.warns(RuntimeWarning, match="placing new rows on the CPU"):
         on_cpu = m.transform(X[4500:])
@@ -369,7 +369,7 @@ def test_v0190_transform_with_diagnostics_honors_chunk_size(monkeypatch):
     assert float(np.max(np.abs(d_1024["Y"] - d_4096["Y"]))) < 1e-5
 
 
-def test_v0190_gpu_oom_falls_back_cleanly_to_cpu_on_transform_and_append(monkeypatch):
+def test_v0190_gpu_oom_falls_back_cleanly_to_cpu_on_transform_and_append(monkeypatch, cuda_budget):
     """Hardening Fix 5: GPU OutOfMemoryError in every-row transform() or _append_every_row() must warn and retry on CPU."""
     import warnings
     from meridian import MERIDIAN
@@ -382,9 +382,9 @@ def test_v0190_gpu_oom_falls_back_cleanly_to_cpu_on_transform_and_append(monkeyp
     assert getattr(m, "_every_row", False)
 
     # 1. Verify _query_device clamps negative free memory cleanly and includes query bytes
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (0, 1 << 30))
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=None: 0)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev=None: 1 << 30)
+    cuda_budget("mem_get_info", lambda _dev=None: (0, 1 << 30))
+    cuda_budget("memory_reserved", lambda _dev=None: 0)
+    cuda_budget("memory_allocated", lambda _dev=None: 1 << 30)
     m._dev_cache = None
     with warnings.catch_warnings(record=True) as ws:
         warnings.simplefilter("always")

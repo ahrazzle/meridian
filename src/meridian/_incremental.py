@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import numpy as np
-import torch
+from . import _arrays as xp
 
 from ._apart import nearest_first
 from ._graph_cuda import ListSearch
@@ -24,12 +24,12 @@ from .primitives import (
 )
 
 
-def _assign_to_centroids(X_t: torch.Tensor, centroids: torch.Tensor) -> torch.Tensor:
+def _assign_to_centroids(X_t: xp.Tensor, centroids: xp.Tensor) -> xp.Tensor:
     dev = X_t.device
     c_norm = (centroids * centroids).sum(dim=1)
-    out = torch.empty(len(X_t), device=dev, dtype=torch.long)
+    out = xp.empty(len(X_t), device=dev, dtype=xp.long)
     bs = 65536 if dev.type == "cuda" else 8192
-    with torch.no_grad():
+    with xp.no_grad():
         _mm = None
         if X_t.device.type == "cpu":
             from ._cpu import mm_bt as _mm
@@ -43,9 +43,10 @@ def _assign_to_centroids(X_t: torch.Tensor, centroids: torch.Tensor) -> torch.Te
     return out
 
 
-def _refresh_atlas_auxiliary(model, dev: torch.device) -> None:
+def _refresh_atlas_auxiliary(model, dev: xp.device) -> None:
     """Refresh macro barycenters (_Z_ref) and open-space moves (_shift_ref) from current _X_ref/_Y_ref."""
-    with torch.no_grad():
+    with xp.no_grad():
+        xp.require_backend(dev)
         X_ref = model._X_ref.to(dev)
         Y_ref = model._Y_ref.to(dev)
         mac_c = model._macro_centroids.to(dev)
@@ -53,21 +54,21 @@ def _refresh_atlas_auxiliary(model, dev: torch.device) -> None:
         macro_assign = _assign_to_centroids(X_ref, mac_c)
         lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(X_ref, mac_c, k_soft=4)
         out_dim = Y_ref.shape[1]
-        Z_num = torch.zeros((M_macro, out_dim), device=dev, dtype=torch.float32)
+        Z_num = xp.zeros((M_macro, out_dim), device=dev, dtype=xp.float32)
         k_soft = lm_idx.shape[1]
         idx_flat = lm_idx.reshape(-1)
         w_flat = B_vals.reshape(-1)
         for c in range(out_dim):
             Z_num[:, c].scatter_add_(0, idx_flat, Y_ref[:, c:c + 1].expand(-1, k_soft).reshape(-1) * w_flat)
-        Z_final = Z_num / torch.clamp(lm_mass.unsqueeze(1), min=1e-8)
+        Z_final = Z_num / xp.clamp(lm_mass.unsqueeze(1), min=1e-8)
         zn = (Z_final * Z_final).sum(dim=1)
         if Z_final.is_cuda:
-            zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
+            zd = xp.sqrt(xp.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
         else:
             from ._cpu import mm_bt
-            zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * mm_bt(Z_final, Z_final), min=0.0))
+            zd = xp.sqrt(xp.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * mm_bt(Z_final, Z_final), min=0.0))
         if (zd > 1e-6).any():
-            model._R0 = float(torch.median(zd[zd > 1e-6]).item())
+            model._R0 = float(xp.median(zd[zd > 1e-6]).item())
         model._Z_ref = Z_final.detach().cpu()
         model._macro_assign_ref = macro_assign.detach().cpu()
         model._shift_ref = None
@@ -75,27 +76,27 @@ def _refresh_atlas_auxiliary(model, dev: torch.device) -> None:
 
 def _merge_ood_state_append(
     ood_state: dict,
-    new_knn_idx: torch.Tensor,
-    new_knn_dists: torch.Tensor,
+    new_knn_idx: xp.Tensor,
+    new_knn_dists: xp.Tensor,
 ) -> dict:
     """Incrementally extend OOD calibration state for newly appended reference rows."""
-    with torch.no_grad():
+    with xp.no_grad():
         dev, idx = new_knn_dists.device, new_knn_idx.long()
         d_ref_new = new_knn_dists.mean(dim=1).clamp_min(1e-12)
-        d_ref_all = torch.cat([ood_state["d_ref"].to(dev), d_ref_new], dim=0)
-        d_far_all = torch.cat([ood_state["d_far"].to(dev), new_knn_dists.amax(dim=1)], dim=0)
+        d_ref_all = xp.cat([ood_state["d_ref"].to(dev), d_ref_new], dim=0)
+        d_far_all = xp.cat([ood_state["d_far"].to(dev), new_knn_dists.amax(dim=1)], dim=0)
         n_old = len(ood_state["d_ref"])
         # A new row is listed by the new rows that have it among their neighbours, and by those of its own neighbours whose lists reach it
-        listed = torch.cat([ood_state["listed"].to(dev), torch.zeros_like(d_ref_new)], dim=0)
-        listed += torch.bincount(idx.reshape(-1), minlength=len(listed))
+        listed = xp.cat([ood_state["listed"].to(dev), xp.zeros_like(d_ref_new)], dim=0)
+        listed += xp.bincount(idx.reshape(-1), minlength=len(listed))
         listed[n_old:] += ((idx < n_old) & (new_knn_dists < d_far_all[idx])).sum(dim=1)
 
         scale_new = d_ref_all[idx].mean(dim=1).clamp_min(1e-12)
         st_s, st_i = ood_state["st_s"], ood_state["st_i"]
-        nov_new = (torch.log(scale_new) - st_s[0]) / st_s[1] + (torch.log(d_ref_new / scale_new) - st_i[0]) / st_i[1]
-        null_all = torch.cat([ood_state["null"].to(dev), nov_new], dim=0).sort().values
-        med = float(torch.median(null_all).item())
-        spread = max(float((1.4826 * torch.median(torch.abs(null_all - med))).item()), 1e-6)
+        nov_new = (xp.log(scale_new) - st_s[0]) / st_s[1] + (xp.log(d_ref_new / scale_new) - st_i[0]) / st_i[1]
+        null_all = xp.cat([ood_state["null"].to(dev), nov_new], dim=0).sort().values
+        med = float(xp.median(null_all).item())
+        spread = max(float((1.4826 * xp.median(xp.abs(null_all - med))).item()), 1e-6)
         return {
             "d_ref": d_ref_all.detach().cpu(),
             "d_far": d_far_all.detach().cpu(),
@@ -116,7 +117,7 @@ class _FrozenRefField2D:
     avoiding hundreds of redundant full-grid FFTs over static reference points.
     """
 
-    def __init__(self, Y_ref: torch.Tensor, Y_new_init: torch.Tensor, grid_size: int, core: bool):
+    def __init__(self, Y_ref: xp.Tensor, Y_new_init: xp.Tensor, grid_size: int, core: bool):
         self.Y_ref = Y_ref.float().contiguous()
         self.G = int(grid_size)
         self.core = bool(core)
@@ -124,17 +125,17 @@ class _FrozenRefField2D:
         self._q_ref_lo, self._q_ref_hi = robust_quantile_bounds(self.Y_ref, q=0.001)
         self._build(Y_new_init)
 
-    def _build(self, Y_new: torch.Tensor) -> None:
+    def _build(self, Y_new: xp.Tensor) -> None:
         G = self.G
         G2 = 2 * G
         dev = self.dev
         if len(Y_new) > 0:
             qn_lo, qn_hi = robust_quantile_bounds(Y_new.float(), q=0.001)
-            y_min = torch.minimum(self._q_ref_lo, qn_lo)
-            y_max = torch.maximum(self._q_ref_hi, qn_hi)
+            y_min = xp.minimum(self._q_ref_lo, qn_lo)
+            y_max = xp.maximum(self._q_ref_hi, qn_hi)
         else:
             y_min, y_max = self._q_ref_lo, self._q_ref_hi
-        span = torch.clamp(y_max - y_min, min=1e-6)
+        span = xp.clamp(y_max - y_min, min=1e-6)
         pad = 0.20 * span + 1e-2
         origin = y_min - pad
         extent = span + 2.0 * pad
@@ -151,32 +152,32 @@ class _FrozenRefField2D:
         u_r = (self.Y_ref[:, 0] - origin[0]) * inv_h
         v_r = (self.Y_ref[:, 1] - origin[1]) * inv_h
         in_r = (u_r >= 0.0) & (u_r <= top) & (v_r >= 0.0) & (v_r <= top)
-        u = torch.clamp(u_r, 0.0, top)
-        v = torch.clamp(v_r, 0.0, top)
+        u = xp.clamp(u_r, 0.0, top)
+        v = xp.clamp(v_r, 0.0, top)
         ix = u.long(); iy = v.long(); fx = u - ix.float(); fy = v - iy.float()
         w00 = (1.0 - fx) * (1.0 - fy); w10 = fx * (1.0 - fy); w01 = (1.0 - fx) * fy; w11 = fx * fy
-        m_in = in_r.to(torch.float32)
+        m_in = in_r.to(xp.float32)
         idx00 = ix * G + iy; idx10 = (ix + 1) * G + iy; idx01 = ix * G + (iy + 1); idx11 = (ix + 1) * G + (iy + 1)
-        grid_flat = torch.zeros(G * G, device=dev, dtype=torch.float32)
+        grid_flat = xp.zeros(G * G, device=dev, dtype=xp.float32)
         grid_flat.scatter_add_(0, idx00, w00 * m_in)
         grid_flat.scatter_add_(0, idx10, w10 * m_in)
         grid_flat.scatter_add_(0, idx01, w01 * m_in)
         grid_flat.scatter_add_(0, idx11, w11 * m_in)
 
-        rho_pad = torch.zeros((G2, G2), device=dev, dtype=torch.float32)
+        rho_pad = xp.zeros((G2, G2), device=dev, dtype=xp.float32)
         rho_pad[:G, :G] = grid_flat.view(G, G)
-        rho_fft = torch.fft.rfft2(rho_pad)
+        rho_fft = xp.fft.rfft2(rho_pad)
 
-        o = torch.arange(G2, device=dev, dtype=torch.float32)
-        offs = torch.where(o < G, o, o - G2) * h
+        o = xp.arange(G2, device=dev, dtype=xp.float32)
+        offs = xp.where(o < G, o, o - G2) * h
         dx = offs.unsqueeze(1); dy = offs.unsqueeze(0)
         r2 = dx * dx + dy * dy
         K = 1.0 / (1.0 + r2)
         dK = (K / (h * h + r2)) if self.core else (K * K)
 
-        self.Phi_flat = torch.fft.irfft2(rho_fft * torch.fft.rfft2(K), s=(G2, G2))[:G, :G].reshape(-1).contiguous()
-        self.Fx_flat = torch.fft.irfft2(rho_fft * torch.fft.rfft2(dx * dK), s=(G2, G2))[:G, :G].reshape(-1).contiguous()
-        self.Fy_flat = torch.fft.irfft2(rho_fft * torch.fft.rfft2(dy * dK), s=(G2, G2))[:G, :G].reshape(-1).contiguous()
+        self.Phi_flat = xp.fft.irfft2(rho_fft * xp.fft.rfft2(K), s=(G2, G2))[:G, :G].reshape(-1).contiguous()
+        self.Fx_flat = xp.fft.irfft2(rho_fft * xp.fft.rfft2(dx * dK), s=(G2, G2))[:G, :G].reshape(-1).contiguous()
+        self.Fy_flat = xp.fft.irfft2(rho_fft * xp.fft.rfft2(dy * dK), s=(G2, G2))[:G, :G].reshape(-1).contiguous()
 
         phi_r = w00 * self.Phi_flat[idx00] + w10 * self.Phi_flat[idx10] + w01 * self.Phi_flat[idx01] + w11 * self.Phi_flat[idx11]
         h2 = float(h) * float(h)
@@ -187,14 +188,14 @@ class _FrozenRefField2D:
         self.Z_ref_ref = max(float((phi_r.double() * m_in.double()).sum().item()) - z_self_ref, 0.0)
         self._new_box_cache: dict = {}
 
-    def follow(self, Y_new: torch.Tensor) -> None:
+    def follow(self, Y_new: xp.Tensor) -> None:
         """Lays the mesh anew if new rows, and not only a few stray ones, have left it by more than a quarter of its width."""
         width = self.h * self.G
         left = lambda lo, hi: any(a < c - 0.25 * width or b > c + 1.25 * width for a, b, c in zip(lo.tolist(), hi.tolist(), self.corner))
         if left(Y_new.amin(0), Y_new.amax(0)) and left(*robust_quantile_bounds(Y_new, q=0.001)):
             self._build(Y_new)
 
-    def repulsion_on_new(self, Y_new: torch.Tensor, beta_rep: float, lr: float) -> tuple[torch.Tensor, float]:
+    def repulsion_on_new(self, Y_new: xp.Tensor, beta_rep: float, lr: float) -> tuple[xp.Tensor, float]:
         G = self.G
         top = G - 1.0001
         Yn = Y_new.float()
@@ -223,8 +224,8 @@ class _FrozenRefField2D:
             u_raw = (Yn[:, 0] - self.origin[0]) * self.inv_h
             v_raw = (Yn[:, 1] - self.origin[1]) * self.inv_h
         in_box = (u_raw >= 0.0) & (u_raw <= top) & (v_raw >= 0.0) & (v_raw <= top)
-        u = torch.clamp(u_raw, 0.0, top)
-        v = torch.clamp(v_raw, 0.0, top)
+        u = xp.clamp(u_raw, 0.0, top)
+        v = xp.clamp(v_raw, 0.0, top)
         ix = u.long(); iy = v.long(); fx = u - ix.float(); fy = v - iy.float()
         w00 = (1.0 - fx) * (1.0 - fy); w10 = fx * (1.0 - fy); w01 = (1.0 - fx) * fy; w11 = fx * fy
         idx00 = ix * G + iy; idx10 = (ix + 1) * G + iy; idx01 = ix * G + (iy + 1); idx11 = (ix + 1) * G + (iy + 1)
@@ -234,14 +235,14 @@ class _FrozenRefField2D:
         fy_nr = w00 * self.Fy_flat[idx00] + w10 * self.Fy_flat[idx10] + w01 * self.Fy_flat[idx01] + w11 * self.Fy_flat[idx11]
         d2_out = ((u_raw - u).square() + (v_raw - v).square()) * (self.h * self.h)
         decay_phi = 1.0 / (1.0 + d2_out)
-        decay_grad = decay_phi * torch.sqrt(decay_phi)
-        F_nr = torch.stack([fx_nr * decay_grad, fy_nr * decay_grad], dim=1)
-        Z_new_ref = float((phi_nr * in_box.to(torch.float32)).sum().item())
+        decay_grad = decay_phi * xp.sqrt(decay_phi)
+        F_nr = xp.stack([fx_nr * decay_grad, fy_nr * decay_grad], dim=1)
+        Z_new_ref = float((phi_nr * in_box.to(xp.float32)).sum().item())
 
         # Exact query-query repulsion: zero-alloc tiled Numba exact on CPU for M <= 4096 (closes #20),
         # exact PyTorch for CUDA M <= 1024, and full-G FFT (with exact CUDA small path) above!
         if M <= 1:
-            F_nn = torch.zeros_like(Yn)
+            F_nn = xp.zeros_like(Yn)
             Z_nn = 0.0
         elif (not Yn.is_cuda) and M <= 4096:
             from ._cpu import exact_cauchy_repulsion_2d_cpu
@@ -259,7 +260,7 @@ class _FrozenRefField2D:
                 Yn, grid_size=G, beta_rep=1.0, mass_pt=None,
                 core=self.core, step_size=lr, box_cache=self._new_box_cache,
             )
-            Z_nn = float(z_nn.item()) if isinstance(z_nn, torch.Tensor) else float(z_nn)
+            Z_nn = float(z_nn.item()) if isinstance(z_nn, xp.Tensor) else float(z_nn)
             F_nn = grad_nn * (-Z_nn / 4.0)
 
         Z_tot = max(self.Z_ref_ref + 2.0 * Z_new_ref + Z_nn, 1e-12)
@@ -269,17 +270,17 @@ class _FrozenRefField2D:
 
 def _frozen_reference_relax_new(
     model,
-    X_ref_t: torch.Tensor,
-    Y_ref_t: torch.Tensor,
-    X_new_t: torch.Tensor,
-    Y_new_init_t: torch.Tensor,
-    ivf_c: torch.Tensor,
-    ivf_a_all: torch.Tensor,
+    X_ref_t: xp.Tensor,
+    Y_ref_t: xp.Tensor,
+    X_new_t: xp.Tensor,
+    Y_new_init_t: xp.Tensor,
+    ivf_c: xp.Tensor,
+    ivf_a_all: xp.Tensor,
     k: int,
     n_probe_eff: int,
     n_epochs: int | None = None,
-    neighbors: tuple[torch.Tensor, torch.Tensor] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    neighbors: tuple[xp.Tensor, xp.Tensor] | None = None,
+) -> tuple[xp.Tensor, xp.Tensor, xp.Tensor]:
     """Relax ONLY Y_new against frozen (X_ref, Y_ref) under MERIDIAN's attraction + PM repulsion.
 
     Existing reference coordinates Y_ref are strictly read-only (ref_drift == 0.0).
@@ -295,7 +296,7 @@ def _frozen_reference_relax_new(
         nn_idx, nn_d = neighbors
         k_eff = nn_idx.shape[1]
     else:
-        X_all = torch.cat([X_ref_t, X_new_t], dim=0)
+        X_all = xp.cat([X_ref_t, X_new_t], dim=0)
         k_eff = min(k, max(1, len(X_all) - 1))
 
         # Exact k-NN of every new point inside [X_ref, X_new] (excluding self at N_ref + i)
@@ -303,7 +304,7 @@ def _frozen_reference_relax_new(
         nn_idx, nn_d = ivf_knn(
             X_all, ivf_c, ivf_a_all, k=k_search, n_probe=n_probe_eff, exclude_self=False, Q=X_new_t
         )
-        self_ids = torch.arange(N_ref, N_ref + M, device=dev)[:, None]
+        self_ids = xp.arange(N_ref, N_ref + M, device=dev)[:, None]
         keep = nn_idx != self_ids
         if k_search > k_eff:
             keep[:, -1] &= ~keep.all(dim=1)
@@ -314,7 +315,7 @@ def _frozen_reference_relax_new(
 
     # Build directed edges from new points (0..M-1) -> all points (0..N_ref+M-1),
     # plus symmetrize new-to-new edges so novel clusters cohere strongly.
-    src_local = torch.arange(M, device=dev, dtype=torch.long).unsqueeze(1).expand(M, k_eff).reshape(-1)
+    src_local = xp.arange(M, device=dev, dtype=xp.long).unsqueeze(1).expand(M, k_eff).reshape(-1)
     dst_all = nn_idx.reshape(-1)
     w_all = p_dir.reshape(-1)
 
@@ -324,59 +325,59 @@ def _frozen_reference_relax_new(
         src_nn = src_local[is_new_dst]
         dst_nn = dst_all[is_new_dst] - N_ref
         w_nn = w_all[is_new_dst]
-        u = torch.minimum(src_nn, dst_nn)
-        v = torch.maximum(src_nn, dst_nn)
+        u = xp.minimum(src_nn, dst_nn)
+        v = xp.maximum(src_nn, dst_nn)
         keys = u * M + v
-        order = torch.argsort(keys)
+        order = xp.argsort(keys)
         ks, us, vs, ws = keys[order], u[order], v[order], w_nn[order]
-        same_next = torch.zeros(len(ks), device=dev, dtype=torch.bool)
+        same_next = xp.zeros(len(ks), device=dev, dtype=xp.bool)
         if len(ks) > 1:
             same_next[:-1] = ks[:-1] == ks[1:]
-        same_prev = torch.zeros_like(same_next)
+        same_prev = xp.zeros_like(same_next)
         if len(ks) > 1:
             same_prev[1:] = same_next[:-1]
         wm = ws.clone()
-        dup = torch.nonzero(same_next, as_tuple=False).squeeze(1)
+        dup = xp.nonzero(same_next, as_tuple=False).squeeze(1)
         if dup.numel() > 0:
             w1, w2 = ws[dup], ws[dup + 1]
             wm[dup] = w1 + w2 - w1 * w2
         k_mask = ~same_prev
         u_u, v_u, w_u = us[k_mask], vs[k_mask], wm[k_mask]
-        e_src_nn = torch.cat([u_u, v_u], dim=0)
-        e_dst_nn = torch.cat([v_u, u_u], dim=0) + N_ref
-        e_w_nn = torch.cat([w_u, w_u], dim=0)
+        e_src_nn = xp.cat([u_u, v_u], dim=0)
+        e_dst_nn = xp.cat([v_u, u_u], dim=0) + N_ref
+        e_w_nn = xp.cat([w_u, w_u], dim=0)
     else:
-        e_src_nn = torch.empty(0, device=dev, dtype=torch.long)
-        e_dst_nn = torch.empty(0, device=dev, dtype=torch.long)
-        e_w_nn = torch.empty(0, device=dev, dtype=torch.float32)
+        e_src_nn = xp.empty(0, device=dev, dtype=xp.long)
+        e_dst_nn = xp.empty(0, device=dev, dtype=xp.long)
+        e_w_nn = xp.empty(0, device=dev, dtype=xp.float32)
 
     # New-to-frozen edges (symmetric unit weight alongside new-to-new fuzzy union edges)
     is_ref_dst = ~is_new_dst
-    e_src = torch.cat([src_local[is_ref_dst], e_src_nn], dim=0)
-    e_dst = torch.cat([dst_all[is_ref_dst], e_dst_nn], dim=0)
-    e_w = torch.cat([w_all[is_ref_dst], e_w_nn], dim=0)
+    e_src = xp.cat([src_local[is_ref_dst], e_src_nn], dim=0)
+    e_dst = xp.cat([dst_all[is_ref_dst], e_dst_nn], dim=0)
+    e_w = xp.cat([w_all[is_ref_dst], e_w_nn], dim=0)
 
     if e_src.numel() == 0:
         return Y_new_init_t, nn_idx, nn_d
 
-    with torch.no_grad():
+    with xp.no_grad():
         Y_new = Y_new_init_t.clone()
         N_tot = N_ref + M
         # Match MERIDIAN's per-particle attraction normalization: 4.0 * N / P_sum
         # Here e_w covers only the M new rows (half of a full symmetric graph's average degree per row -> 4.0 * M / sum)
-        P_new = float(torch.clamp(e_w.sum(), min=1e-6).item())
+        P_new = float(xp.clamp(e_w.sum(), min=1e-6).item())
         att_norm = 4.0 * float(M) / P_new
         beta_rep = float(getattr(model, "beta_eq_", 0.25))
-        R_rms = max(float(torch.sqrt((Y_ref_t * Y_ref_t).sum(dim=1).mean()).item()), 1.0)
+        R_rms = max(float(xp.sqrt((Y_ref_t * Y_ref_t).sum(dim=1).mean()).item()), 1.0)
 
-        m1 = torch.zeros_like(Y_new)
-        v1 = torch.zeros_like(Y_new)
+        m1 = xp.zeros_like(Y_new)
+        v1 = xp.zeros_like(Y_new)
         b1, b2, eps = 0.85, 0.99, 1e-8
         auto_stop = n_epochs is None
         n_steps = int(model.n_epochs // 2) if auto_stop else max(1, int(n_epochs))
         n_steps = max(n_steps, 20) if auto_stop else n_steps
         cohesion_end = n_steps // 4
-        Y_comb = torch.empty((N_tot, Y_ref_t.shape[1]), device=dev, dtype=torch.float32)
+        Y_comb = xp.empty((N_tot, Y_ref_t.shape[1]), device=dev, dtype=xp.float32)
         Y_comb[:N_ref] = Y_ref_t
         settled = 0
         out_dim_r = Y_comb.shape[1]
@@ -406,9 +407,9 @@ def _frozen_reference_relax_new(
             Y_comb[N_ref:] = Y_new
             diff_e = Y_new[e_src] - Y_comb[e_dst]
             r2_e = (diff_e * diff_e).sum(dim=1, keepdim=True)
-            coercive = (1.0 / (1.0 + r2_e)) + (0.01 * torch.rsqrt(1.0 + r2_e))
+            coercive = (1.0 / (1.0 + r2_e)) + (0.01 * xp.rsqrt(1.0 + r2_e))
             f_e = (att_mult * att_norm * e_w.unsqueeze(1) * coercive) * diff_e
-            grad_att = torch.zeros_like(Y_new)
+            grad_att = xp.zeros_like(Y_new)
             grad_att.index_add_(0, e_src, f_e)
 
             # Full-map repulsion on [Y_ref_frozen, Y_new]; apply ONLY to Y_new!
@@ -438,18 +439,18 @@ def _frozen_reference_relax_new(
                 grad_rep = grad_rep_all[N_ref:] * float(N_tot)
 
             g_tot = grad_att + grad_rep
-            gn = torch.norm(g_tot, dim=1, keepdim=True)
-            g_tot = torch.where(gn > 50.0, g_tot * (50.0 / torch.clamp(gn, min=1e-6)), g_tot)
+            gn = xp.norm(g_tot, dim=1, keepdim=True)
+            g_tot = xp.where(gn > 50.0, g_tot * (50.0 / xp.clamp(gn, min=1e-6)), g_tot)
             m1 = b1 * m1 + (1.0 - b1) * g_tot
             v1 = b2 * v1 + (1.0 - b2) * (g_tot * g_tot)
             m_hat = m1 / (1.0 - b1 ** epoch)
             v_hat = v1 / (1.0 - b2 ** epoch)
-            step_vec = lr * m_hat / (torch.sqrt(v_hat) + eps)
-            snorm = torch.norm(step_vec, dim=1, keepdim=True)
-            step_vec = torch.where(snorm > step_cap, step_vec * (step_cap / torch.clamp(snorm, min=1e-6)), step_vec)
+            step_vec = lr * m_hat / (xp.sqrt(v_hat) + eps)
+            snorm = xp.norm(step_vec, dim=1, keepdim=True)
+            step_vec = xp.where(snorm > step_cap, step_vec * (step_cap / xp.clamp(snorm, min=1e-6)), step_vec)
             Y_new = Y_new - step_vec
             if auto_stop and epoch > cohesion_end + 8:
-                rel_move = float(torch.sqrt((step_vec * step_vec).sum(dim=1).mean()).item()) / R_rms
+                rel_move = float(xp.sqrt((step_vec * step_vec).sum(dim=1).mean()).item()) / R_rms
                 if rel_move < 5e-4:
                     settled += 1
                     if settled >= 3:
@@ -460,7 +461,7 @@ def _frozen_reference_relax_new(
     return at_rest(Y_new_init_t, Y_new, nn_idx, N_ref), nn_idx, nn_d
 
 
-def _nearest_in_batch(x: torch.Tensor, centers: torch.Tensor, lists: torch.Tensor, k: int, probes: int) -> torch.Tensor:
+def _nearest_in_batch(x: xp.Tensor, centers: xp.Tensor, lists: xp.Tensor, k: int, probes: int) -> xp.Tensor:
     """The k nearest rows of every row of a batch within it, found in the same way as its nearest fitted rows: by exact distances to the rows of as many inverted lists.
 
     In noise the lists miss some of the fitted neighbours; if none of the new ones were missed, every row of the batch would have too many of these and look like one of a
@@ -468,12 +469,12 @@ def _nearest_in_batch(x: torch.Tensor, centers: torch.Tensor, lists: torch.Tenso
     """
     order = lists.argsort(stable=True)
     ids = order[ListSearch(x[order], lists[order], centers, probes)(x, k + 1)[0]]
-    other = ids != torch.arange(len(x), device=x.device)[:, None]
+    other = ids != xp.arange(len(x), device=x.device)[:, None]
     other[:, -1] &= ~other.all(1)                                                         # of more than k copies a row need not find itself
     return ids[other].view(len(x), k)
 
 
-@torch.no_grad()
+@xp.no_grad()
 def _append_every_row(model, X_new, *, step: int, n_update_epochs: int | None) -> object:
     """Zero-drift append to a reference that holds every row: new rows are placed, relaxed against the frozen map, and all kept, `step` at a time."""
     import warnings
@@ -482,10 +483,11 @@ def _append_every_row(model, X_new, *, step: int, n_update_epochs: int | None) -
     X_norm = preprocess_transform(X_new, metric, getattr(model, "_x_mean", None), float(getattr(model, "_x_scale", 1.0)))
     k = model._k_eff
 
-    def _run_chunk(x_chunk_np: np.ndarray, y_init_np: np.ndarray, run_dev: torch.device):
+    def _run_chunk(x_chunk_np: np.ndarray, y_init_np: np.ndarray, run_dev: xp.device):
+        xp.require_backend(run_dev)
         centers = model._ivf_centroids.to(run_dev)
-        x = torch.as_tensor(x_chunk_np, device=run_dev, dtype=torch.float32)
-        y = torch.as_tensor(y_init_np, device=run_dev, dtype=torch.float32)
+        x = xp.as_tensor(x_chunk_np, device=run_dev, dtype=xp.float32)
+        y = xp.as_tensor(y_init_np, device=run_dev, dtype=xp.float32)
         st = model._get_dev_state(run_dev)
         lists = _assign_to_centroids(x, centers)
         n_ref = len(st["Y_ref"])
@@ -493,7 +495,7 @@ def _append_every_row(model, X_new, *, step: int, n_update_epochs: int | None) -
         near, _ = st["row_search"](x, known)
         among = _nearest_in_batch(x, centers, lists, min(4 * k, len(x) - 1), model._n_probe_eff)
         # New rows count from n_ref on. Where both are equally near, fitted rows come before new ones: however many copies of a fitted row arrive at once, each has the original
-        near, far = nearest_first(x, st["X_ref"], torch.cat([near.long(), among.long() + n_ref], 1), known)
+        near, far = nearest_first(x, st["X_ref"], xp.cat([near.long(), among.long() + n_ref], 1), known)
         among = among[:, :k].contiguous()
         idx, d = near[:, :k].contiguous(), far[:, :k].contiguous()
         y, idx, d = _frozen_reference_relax_new(
@@ -501,7 +503,7 @@ def _append_every_row(model, X_new, *, step: int, n_update_epochs: int | None) -
         )
         # Now that rows of a new kind have found their own room, every new row takes the place that transform() would give it among all others
         ood = _merge_ood_state_append(st["ood_state"], idx, d)
-        joint = FinishedMap(st["X_ref"], torch.cat([st["Y_ref"], y.float()]), ood["d_ref"].to(run_dev), ood["listed"].to(run_dev), k)
+        joint = FinishedMap(st["X_ref"], xp.cat([st["Y_ref"], y.float()]), ood["d_ref"].to(run_dev), ood["listed"].to(run_dev), k)
         y = joint.place(x, idx, d, 10, batch=True)[0]
         if y.shape[1] == 2:
             y = join(st["Y_ref"].float(), y, near, among, k, model.n_epochs if n_update_epochs is None else n_update_epochs, joint.copied)
@@ -513,29 +515,29 @@ def _append_every_row(model, X_new, *, step: int, n_update_epochs: int | None) -
         dev = model._query_device(n_queries=len(x_slice_np))
         try:
             x_cpu, y, ood, lists = _run_chunk(x_slice_np, y_init_np, dev)
-        except torch.cuda.OutOfMemoryError:
+        except xp.cuda.OutOfMemoryError:
             if dev.type != "cuda":
                 raise
             model._dev_cache = None
-            torch.cuda.empty_cache()
+            xp.cuda.empty_cache()
             warnings.warn(
                 "GPU ran out of memory while appending new rows to the every-row reference; "
                 "retrying chunk on the CPU.",
                 RuntimeWarning,
                 stacklevel=2,
             )
-            dev = torch.device("cpu")
+            dev = xp.device("cpu")
             x_cpu, y, ood, lists = _run_chunk(x_slice_np, y_init_np, dev)
-        lists = torch.cat([model._ivf_assign.long(), lists])
+        lists = xp.cat([model._ivf_assign.long(), lists])
         order = lists.argsort(stable=True)                                                # the reference stays in the order of its lists
         n_ref = len(model._Y_ref)
-        at = torch.empty_like(order)
-        at[order] = torch.arange(len(order))
+        at = xp.empty_like(order)
+        at[order] = xp.arange(len(order))
         model.__dict__.update(dict(                                                       # all at once, so that a failure leaves the model as it was
-            _X_ref=torch.cat([model._X_ref, x_cpu])[order],
-            _Y_ref=torch.cat([model._Y_ref, y])[order],
-            _ivf_assign=lists[order].to(torch.int32),
-            _row_ref=at[torch.cat([model._row_ref.long(), torch.arange(n_ref, n_ref + len(y))])].to(torch.int32),
+            _X_ref=xp.cat([model._X_ref, x_cpu])[order],
+            _Y_ref=xp.cat([model._Y_ref, y])[order],
+            _ivf_assign=lists[order].to(xp.int32),
+            _row_ref=at[xp.cat([model._row_ref.long(), xp.arange(n_ref, n_ref + len(y))])].to(xp.int32),
             _ref_ht_weights=np.concatenate([np.asarray(model._ref_ht_weights), np.ones(len(y))])[order.numpy()],
             _ood_state={**ood, **{name: ood[name][order] for name in ("d_ref", "d_far", "listed")}},
             embedding_=np.concatenate([model.embedding_, y.numpy()], axis=0),
@@ -544,17 +546,17 @@ def _append_every_row(model, X_new, *, step: int, n_update_epochs: int | None) -
     aux_dev = model._query_device()
     try:
         _refresh_atlas_auxiliary(model, aux_dev)
-    except torch.cuda.OutOfMemoryError:
+    except xp.cuda.OutOfMemoryError:
         if aux_dev.type != "cuda":
             raise
         model._dev_cache = None
-        torch.cuda.empty_cache()
+        xp.cuda.empty_cache()
         warnings.warn(
             "GPU ran out of memory while refreshing every-row auxiliary state; retrying on the CPU.",
             RuntimeWarning,
             stacklevel=2,
         )
-        _refresh_atlas_auxiliary(model, torch.device("cpu"))
+        _refresh_atlas_auxiliary(model, xp.device("cpu"))
     return model
 
 
@@ -587,10 +589,10 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
     nn_idx_last = nn_d_last = None
     for s0 in range(0, M, cap):
         s1 = min(s0 + cap, M)
-        X_ch = torch.as_tensor(X_new_norm[s0:s1], device=dev, dtype=torch.float32)
-        Y_ch = torch.as_tensor(Y_new[s0:s1], device=dev, dtype=torch.float32)
+        X_ch = xp.as_tensor(X_new_norm[s0:s1], device=dev, dtype=xp.float32)
+        Y_ch = xp.as_tensor(Y_new[s0:s1], device=dev, dtype=xp.float32)
         a_ch = _assign_to_centroids(X_ch, ivf_c)
-        ivf_a_ch = torch.cat([model._ivf_assign.to(dev), a_ch], dim=0)
+        ivf_a_ch = xp.cat([model._ivf_assign.to(dev), a_ch], dim=0)
         Y_rel, nn_idx_last, nn_d_last = _frozen_reference_relax_new(
             model, X_ref_old_t, Y_ref_old_t, X_ch, Y_ch,
             ivf_c, ivf_a_ch, k, n_probe_eff, n_epochs=n_update_epochs,
@@ -600,13 +602,13 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
     model.embedding_ = np.concatenate([model.embedding_, Y_new], axis=0)
 
     if not getattr(model, "_is_atlas", False) and (N_ref_old + M) <= cap:
-        X_new_t = torch.as_tensor(X_new_norm, device=dev, dtype=torch.float32)
-        Y_new_relaxed = torch.as_tensor(Y_new, device=dev, dtype=torch.float32)
+        X_new_t = xp.as_tensor(X_new_norm, device=dev, dtype=xp.float32)
+        Y_new_relaxed = xp.as_tensor(Y_new, device=dev, dtype=xp.float32)
         new_ivf_a = _assign_to_centroids(X_new_t, ivf_c)
-        ivf_a_all = torch.cat([model._ivf_assign.to(dev), new_ivf_a], dim=0)
+        ivf_a_all = xp.cat([model._ivf_assign.to(dev), new_ivf_a], dim=0)
         _, sigma_new, _ = calibrate_local_affinities(nn_d_last)
-        X_ref_all = torch.cat([X_ref_old_t, X_new_t], dim=0)
-        Y_ref_all = torch.cat([Y_ref_old_t, Y_new_relaxed], dim=0)
+        X_ref_all = xp.cat([X_ref_old_t, X_new_t], dim=0)
+        Y_ref_all = xp.cat([Y_ref_old_t, Y_new_relaxed], dim=0)
         model._X_ref = X_ref_all.detach().cpu()
         model._Y_ref = Y_ref_all.detach().cpu()
         model._ivf_assign = ivf_a_all.detach().cpu()
@@ -628,11 +630,11 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
 
         if M > cap:
             sub_idx = np.sort(rng.choice(M, size=cap, replace=False))
-            X_new_t = torch.as_tensor(X_new_norm[sub_idx], device=dev, dtype=torch.float32)
-            Y_new_t = torch.as_tensor(Y_new[sub_idx], device=dev, dtype=torch.float32)
+            X_new_t = xp.as_tensor(X_new_norm[sub_idx], device=dev, dtype=xp.float32)
+            Y_new_t = xp.as_tensor(Y_new[sub_idx], device=dev, dtype=xp.float32)
         else:
-            X_new_t = torch.as_tensor(X_new_norm, device=dev, dtype=torch.float32)
-            Y_new_t = torch.as_tensor(Y_new, device=dev, dtype=torch.float32)
+            X_new_t = xp.as_tensor(X_new_norm, device=dev, dtype=xp.float32)
+            Y_new_t = xp.as_tensor(Y_new, device=dev, dtype=xp.float32)
 
         w_old_f = getattr(model, "_ref_ht_weights", None)
         n_old_pop = N_total - M
@@ -642,22 +644,22 @@ def _partial_fit_frozen(model, X_new, *, atlas_size: int, n_update_epochs: int |
             w_old_f = np.asarray(w_old_f, dtype=np.float64)
         w_new_sub = np.full(len(X_new_t), float(M) / max(len(X_new_t), 1), dtype=np.float64)
         if N_ref_old + len(X_new_t) <= cap:
-            X_ref_all = torch.cat([model._X_ref.to(dev), X_new_t], dim=0)
-            Y_ref_all = torch.cat([model._Y_ref.to(dev), Y_new_t], dim=0)
+            X_ref_all = xp.cat([model._X_ref.to(dev), X_new_t], dim=0)
+            Y_ref_all = xp.cat([model._Y_ref.to(dev), Y_new_t], dim=0)
             w_ref_new = np.concatenate([w_old_f, w_new_sub])
         else:
             # Joint density-tempered exponential-clock selection (same physics as _choose_atlas):
             # old atlas points and new batch points compete purely by sqrt(cell_population),
             # and kept atoms inherit exact cell-level population weights summing to N_total.
-            X_pool = torch.cat([model._X_ref.to(dev), X_new_t], dim=0)
-            Y_pool = torch.cat([model._Y_ref.to(dev), Y_new_t], dim=0)
+            X_pool = xp.cat([model._X_ref.to(dev), X_new_t], dim=0)
+            Y_pool = xp.cat([model._Y_ref.to(dev), Y_new_t], dim=0)
             w_pool = np.concatenate([w_old_f, w_new_sub])
             cells_pool = _assign_to_centroids(X_pool, model._ivf_centroids.to(dev)).cpu().numpy()
             n_cells = len(model._ivf_centroids)
             counts_pool = np.bincount(cells_pool, minlength=n_cells)
             times = rng.standard_exponential(len(X_pool)) * np.sqrt(np.maximum(counts_pool[cells_pool], 1))
             pick = np.sort(np.argpartition(times, cap - 1)[:cap])
-            pick_t = torch.as_tensor(pick, device=dev, dtype=torch.long)
+            pick_t = xp.as_tensor(pick, device=dev, dtype=xp.long)
             X_ref_all = X_pool[pick_t]
             Y_ref_all = Y_pool[pick_t]
             cell_mass = np.bincount(cells_pool, weights=w_pool, minlength=n_cells)
@@ -770,7 +772,7 @@ def _sample_stratum_dt(
     w_arr: np.ndarray,
     budget: int,
     rng: np.random.Generator,
-    dev: torch.device,
+    dev: xp.device,
     metric: str,
     alpha_seed: float,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -781,12 +783,12 @@ def _sample_stratum_dt(
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
     if b >= k_n:
         return np.arange(k_n, dtype=np.int64), np.asarray(w_arr, dtype=np.float64).copy()
-    with torch.no_grad():
+    with xp.no_grad():
         if metric == "euclidean":
             X_pre, _, _ = preprocess_fit(X_raw, metric)
         else:
             X_pre = np.asarray(X_raw, dtype=np.float32)
-        X_t = torch.as_tensor(X_pre, device=dev, dtype=torch.float32)
+        X_t = xp.as_tensor(X_pre, device=dev, dtype=xp.float32)
         del X_pre
         n_cells = max(1, min(k_n, max(4, k_n // 2), max(8, min(2048, math.isqrt(min(k_n, 1_500_000))))))
         cb_centroids, assign_t, _ = density_tempered_seeding(
@@ -830,7 +832,7 @@ def _warm_relax_reference(
     X_centered, x_mean, x_scale = preprocess_fit(X_all_raw, metric)
     model._x_mean = x_mean
     model._x_scale = x_scale
-    X_t = torch.as_tensor(X_centered, device=dev, dtype=torch.float32)
+    X_t = xp.as_tensor(X_centered, device=dev, dtype=xp.float32)
     N, _ = X_t.shape
     model._n_ref = N
     model._is_atlas = atlas
@@ -858,7 +860,7 @@ def _warm_relax_reference(
         )
     knn_idx_loc = knn_idx[:, :k_eff].contiguous()
     knn_dists_loc = knn_dists[:, :k_eff].contiguous()
-    mass_pt_t = (torch.as_tensor(mass_pt_np, device=dev, dtype=torch.float32) if mass_pt_np is not None else None)
+    mass_pt_t = (xp.as_tensor(mass_pt_np, device=dev, dtype=xp.float32) if mass_pt_np is not None else None)
     if mass_pt_t is not None:
         mass_pt_t = mass_pt_t * (float(N) / mass_pt_t.sum().clamp_min(1e-12))
     edge_src, edge_dst, edge_w, _ = calibrate_hybrid_affinities(
@@ -890,14 +892,14 @@ def _warm_relax_reference(
                 lm_idx, B_vals, lm_mass = build_soft_barycenter_weights(X_t, macro_centroids, k_soft=4, mass_pt=mass_pt_t)
             alpha_pt = (B_vals * geo_diag["alpha_patch"].to(dev)[lm_idx]).sum(dim=1)
     else:
-        with torch.no_grad():
+        with xp.no_grad():
             cn = (macro_centroids * macro_centroids).sum(dim=1)
             if is_cuda:
                 dots_m = macro_centroids @ macro_centroids.T
             else:
                 from ._cpu import mm_bt
                 dots_m = mm_bt(macro_centroids, macro_centroids)
-            D_macro = torch.sqrt(torch.clamp(cn.unsqueeze(1) + cn.unsqueeze(0) - 2.0 * dots_m, min=0.0))
+            D_macro = xp.sqrt(xp.clamp(cn.unsqueeze(1) + cn.unsqueeze(0) - 2.0 * dots_m, min=0.0))
             D_macro.fill_diagonal_(0.0)
         alpha_geo = 0.0
         geo_diag = {"alpha_geo": 0.0, "components": []}
@@ -905,16 +907,16 @@ def _warm_relax_reference(
     model.geodesic_diag_ = geo_diag
 
     high_dim = (1.0 - w_2d) * (1.0 - alpha_geo)
-    finite_macro = torch.isfinite(D_macro)
+    finite_macro = xp.isfinite(D_macro)
     off = D_macro[finite_macro & (D_macro > 1e-9)]
-    med_d_macro = float(torch.median(off).item()) if off.numel() > 0 else 1.0
-    m_tilde = torch.clamp(lm_mass, min=1.0)
-    m_tilde = m_tilde / torch.clamp(m_tilde.mean(), min=1e-12)
+    med_d_macro = float(xp.median(off).item()) if off.numel() > 0 else 1.0
+    m_tilde = xp.clamp(lm_mass, min=1.0)
+    m_tilde = m_tilde / xp.clamp(m_tilde.mean(), min=1e-12)
     comp = float(getattr(model, "compression", 0.0))
-    D_init = torch.where(finite_macro, D_macro, torch.full_like(D_macro, med_d_macro))
+    D_init = xp.where(finite_macro, D_macro, xp.full_like(D_macro, med_d_macro))
 
-    with torch.no_grad():
-        Y = torch.as_tensor(Y_init_np, device=dev, dtype=torch.float32).clone()
+    with xp.no_grad():
+        Y = xp.as_tensor(Y_init_np, device=dev, dtype=xp.float32).clone()
         Y = Y - Y.mean(dim=0, keepdim=True)
         # Zero-constant exact 1-D Cauchy KL equilibrium scale s* = argmin_{s<=1} KL(P || Q(s*Y)):
         # converts an oversized map of every row (std ~ sqrt(N_old)) handed into a capped atlas update
@@ -926,13 +928,13 @@ def _warm_relax_reference(
             d2_e = (Y[edge_src] - Y[edge_dst]).square().sum(dim=1).double()
             w_e = edge_w.double()
             w_e_sum = _dsum(w_e).clamp_min(1e-30)
-            gen_s = torch.Generator(device="cpu").manual_seed(int(model.seed) + 31)
+            gen_s = xp.Generator(device="cpu").manual_seed(int(model.seed) + 31)
             n_rp = min(32768, N * 8)
-            ri = torch.randint(0, N, (n_rp,), generator=gen_s).to(dev)
-            rj = torch.randint(0, N - 1, (n_rp,), generator=gen_s).to(dev)
+            ri = xp.randint(0, N, (n_rp,), generator=gen_s).to(dev)
+            rj = xp.randint(0, N - 1, (n_rp,), generator=gen_s).to(dev)
             rj = rj + (rj >= ri).long()
             d2_r = (Y[ri] - Y[rj]).square().sum(dim=1).double()
-            w_r = (mass_pt_t[ri].double() * mass_pt_t[rj].double()) if mass_pt_t is not None else torch.ones_like(d2_r)
+            w_r = (mass_pt_t[ri].double() * mass_pt_t[rj].double()) if mass_pt_t is not None else xp.ones_like(d2_r)
             def _kl_dlog(ls2: float) -> float:
                 s2 = math.exp(ls2)
                 sd_e = s2 * d2_e
@@ -961,9 +963,9 @@ def _warm_relax_reference(
                         else:
                             lo_ls = mid_ls
                     Y = Y * float(math.exp(0.25 * (lo_ls + hi_ls)))
-        if float(torch.sqrt(_dmean((Y * Y).sum(dim=1))).item()) < 1e-6:
-            gen_cpu = torch.Generator(device="cpu").manual_seed(model.seed + 17)
-            Y = torch.randn((N, out_dim), generator=gen_cpu, dtype=torch.float32).to(dev)
+        if float(xp.sqrt(_dmean((Y * Y).sum(dim=1))).item()) < 1e-6:
+            gen_cpu = xp.Generator(device="cpu").manual_seed(model.seed + 17)
+            Y = xp.randn((N, out_dim), generator=gen_cpu, dtype=xp.float32).to(dev)
 
         use_global = float(model.gamma_macro) > 0.0 and N >= 8
         lm_pts = None; B_tgt = None; has_patch = False
@@ -982,8 +984,8 @@ def _warm_relax_reference(
                 )
             else:
                 L = min(64, N)
-                lm_pts = torch.randperm(N, generator=torch.Generator(device="cpu").manual_seed(model.seed + 23))[:L].to(dev)
-                T_amb = torch.cdist(X_t, X_t[lm_pts], compute_mode="donot_use_mm_for_euclid_dist")
+                lm_pts = xp.randperm(N, generator=xp.Generator(device="cpu").manual_seed(model.seed + 23))[:L].to(dev)
+                T_amb = xp.cdist(X_t, X_t[lm_pts], compute_mode="donot_use_mm_for_euclid_dist")
                 if alpha_pt is not None:
                     D_m_lm = (D_init[:, lm_idx[lm_pts]] * B_vals[lm_pts].unsqueeze(0)).sum(dim=2)
                     T_geo = (B_vals.unsqueeze(2) * D_m_lm[lm_idx]).sum(dim=1)
@@ -992,26 +994,26 @@ def _warm_relax_reference(
                 else:
                     T_mat = T_amb
                 flat = T_mat.reshape(-1)
-                order = torch.argsort(flat)
-                ranks = torch.empty_like(flat)
+                order = xp.argsort(flat)
+                ranks = xp.empty_like(flat)
                 hd_w = (1.0 - w_2d) * (1.0 - alpha_pair) if alpha_pt is not None else high_dim
                 if mass_pt_t is not None:
                     wf_row = mass_pt_t / _dsum(mass_pt_t).clamp_min(1e-12)
                     wf_flat = wf_row.unsqueeze(1).expand(N, L).reshape(-1)
                     ws = wf_flat[order].double()
-                    ranks[order] = ((torch.cumsum(ws, dim=0) - 0.5 * ws) / _dsum(ws).clamp_min(1e-12)).to(flat.dtype)
+                    ranks[order] = ((xp.cumsum(ws, dim=0) - 0.5 * ws) / _dsum(ws).clamp_min(1e-12)).to(flat.dtype)
                     w2 = (wf_row / float(L)).unsqueeze(1)
-                    def _wz(mat: torch.Tensor) -> torch.Tensor:
+                    def _wz(mat: xp.Tensor) -> xp.Tensor:
                         mu_m = _dsum(w2 * mat)
-                        sd_m = torch.sqrt(_dsum(w2 * (mat - mu_m).square()) + 1e-12)
+                        sd_m = xp.sqrt(_dsum(w2 * (mat - mu_m).square()) + 1e-12)
                         return (mat - mu_m) / sd_m
                     B_rk = _wz(ranks.view(N, L))
-                    B_raw = _wz(torch.sqrt(T_mat + 1e-6))
+                    B_raw = _wz(xp.sqrt(T_mat + 1e-6))
                     B_tgt = _wz((1.0 - hd_w) * B_raw + hd_w * B_rk).contiguous()
                 else:
-                    ranks[order] = torch.linspace(0.0, 1.0, flat.numel(), device=dev, dtype=torch.float32)
+                    ranks[order] = xp.linspace(0.0, 1.0, flat.numel(), device=dev, dtype=xp.float32)
                     B_rk = ranks.view(N, L)
-                    B_raw = torch.sqrt(T_mat + 1e-6)
+                    B_raw = xp.sqrt(T_mat + 1e-6)
                     B_rk = (B_rk - _dmean(B_rk)) / _dstd(B_rk).clamp_min(1e-6)
                     B_raw = (B_raw - _dmean(B_raw)) / _dstd(B_raw).clamp_min(1e-6)
                     B_tgt = (1.0 - hd_w) * B_raw + hd_w * B_rk
@@ -1020,26 +1022,26 @@ def _warm_relax_reference(
 
             _ps = (lambda t: t.sum()) if dev.type == "cuda" else __import__("meridian._cpu", fromlist=["det_sum"]).det_sum
             m_w = lm_mass / _ps(lm_mass).clamp_min(1e-12)
-            W_p = (m_w.unsqueeze(1) * m_w.unsqueeze(0)) * (1.0 - torch.eye(M_macro, device=dev, dtype=torch.float32)) * finite_macro.to(torch.float32)
+            W_p = (m_w.unsqueeze(1) * m_w.unsqueeze(0)) * (1.0 - xp.eye(M_macro, device=dev, dtype=xp.float32)) * finite_macro.to(xp.float32)
             w_p_sum = _ps(W_p)
             has_patch = bool((w_p_sum > 1e-12).item()) and M_macro >= 4
             if has_patch:
                 W_p = W_p / w_p_sum
                 D_patch_target = D_macro
                 med_d_macro_fit = med_d_macro
-                D_p_safe = torch.where(finite_macro, D_patch_target, torch.zeros_like(D_patch_target))
-                Bp_lin = torch.sqrt(D_p_safe + 1e-6)
-                Bp_log = torch.log1p(torch.sqrt(D_p_safe / max(med_d_macro_fit, 1e-6) + 1e-6))
-                mu_l = _ps(W_p * Bp_lin); sig_l = torch.sqrt(_ps(W_p * (Bp_lin - mu_l).square()) + 1e-12)
-                mu_g = _ps(W_p * Bp_log); sig_g = torch.sqrt(_ps(W_p * (Bp_log - mu_g).square()) + 1e-12)
+                D_p_safe = xp.where(finite_macro, D_patch_target, xp.zeros_like(D_patch_target))
+                Bp_lin = xp.sqrt(D_p_safe + 1e-6)
+                Bp_log = xp.log1p(xp.sqrt(D_p_safe / max(med_d_macro_fit, 1e-6) + 1e-6))
+                mu_l = _ps(W_p * Bp_lin); sig_l = xp.sqrt(_ps(W_p * (Bp_lin - mu_l).square()) + 1e-12)
+                mu_g = _ps(W_p * Bp_log); sig_g = xp.sqrt(_ps(W_p * (Bp_log - mu_g).square()) + 1e-12)
                 Bp_comb = (1.0 - high_dim) * ((Bp_lin - mu_l) / sig_l) + high_dim * ((Bp_log - mu_g) / sig_g)
                 mu_bp = _ps(W_p * Bp_comb)
-                sig_bp = torch.sqrt(_ps(W_p * (Bp_comb - mu_bp).square()) + 1e-12)
+                sig_bp = xp.sqrt(_ps(W_p * (Bp_comb - mu_bp).square()) + 1e-12)
                 Bp_mat = (Bp_comb - mu_bp) / sig_bp
                 inv_m_norm = (1.0 / lm_mass.clamp_min(1.0)).unsqueeze(1)
                 if comp > 0.0:
                     target_comp = macro_target(D_macro, lm_mass, blend=high_dim, exponent=1.0 - comp, n_components=out_dim)
-                    W_comp = (m_tilde.unsqueeze(1) * m_tilde.unsqueeze(0)) * finite_macro.to(torch.float32)
+                    W_comp = (m_tilde.unsqueeze(1) * m_tilde.unsqueeze(0)) * finite_macro.to(xp.float32)
                     W_comp.fill_diagonal_(0.0)
 
         base_steps = max(40, min(160, int(model.n_epochs // 4)))
@@ -1069,11 +1071,11 @@ def _warm_relax_reference(
         Z_final = _compute_barycenters(Y, lm_idx, B_vals_zf, lm_mass)
         zn = (Z_final * Z_final).sum(dim=1)
         if Z_final.is_cuda:
-            zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
+            zd = xp.sqrt(xp.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
         else:
             from ._cpu import mm_bt
-            zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * mm_bt(Z_final, Z_final), min=0.0))
-        R0_final = float(torch.median(zd[zd > 1e-6]).item()) if (zd > 1e-6).any() else R0
+            zd = xp.sqrt(xp.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * mm_bt(Z_final, Z_final), min=0.0))
+        R0_final = float(xp.median(zd[zd > 1e-6]).item()) if (zd > 1e-6).any() else R0
 
     model._list_links = None
     model._sinkhorn_dual = None
@@ -1104,24 +1106,24 @@ def _warm_relax_reference(
 
 
 
-def _anchor_nn_sq(X_c: torch.Tensor) -> torch.Tensor:
+def _anchor_nn_sq(X_c: xp.Tensor) -> xp.Tensor:
     """Exact float64 local 2-NN squared spacing per anchor, floored at 1e-4 * median(pos)."""
     na = int(X_c.shape[0])
     dev = X_c.device
     if na <= 1:
-        return torch.ones(na, device=dev, dtype=torch.float64)
+        return xp.ones(na, device=dev, dtype=xp.float64)
     k_t = min(2, na - 1)
     chunk = max(512, min(8192, 32_000_000 // max(na, 1)))
-    nn_sq = torch.empty(na, device=dev, dtype=torch.float64)
+    nn_sq = xp.empty(na, device=dev, dtype=xp.float64)
     for start in range(0, na, chunk):
         end = min(start + chunk, na)
-        d2 = torch.cdist(X_c[start:end], X_c).square()
-        rows = torch.arange(end - start, device=dev)
+        d2 = xp.cdist(X_c[start:end], X_c).square()
+        rows = xp.arange(end - start, device=dev)
         d2[rows, rows + start] = float("inf")
-        vals, _ = torch.topk(d2, k=k_t, dim=1, largest=False)
+        vals, _ = xp.topk(d2, k=k_t, dim=1, largest=False)
         nn_sq[start:end] = vals[:, -1]
     pos = nn_sq[nn_sq > 0.0]
-    med_pos = float(torch.median(pos).item()) if pos.numel() > 0 else 1.0
+    med_pos = float(xp.median(pos).item()) if pos.numel() > 0 else 1.0
     floor_v = max(1e-4 * med_pos, 1e-30)
     return nn_sq.clamp_min(floor_v)
 
@@ -1130,7 +1132,7 @@ def _local_anchor_warp(
     Y_pts: np.ndarray,
     a0_np: np.ndarray,
     a2_np: np.ndarray,
-    dev: torch.device,
+    dev: xp.device,
     *,
     kw: int = 12,
 ) -> np.ndarray:
@@ -1149,9 +1151,9 @@ def _local_anchor_warp(
         return (np.asarray(Y_pts, dtype=np.float64) + delta0).astype(Y_pts.dtype, copy=False)
 
     out = np.empty_like(Y_pts)
-    with torch.no_grad():
-        a0 = torch.as_tensor(a0_np, device=dev, dtype=torch.float64)
-        a2 = torch.as_tensor(a2_np, device=dev, dtype=torch.float64)
+    with xp.no_grad():
+        a0 = xp.as_tensor(a0_np, device=dev, dtype=xp.float64)
+        a2 = xp.as_tensor(a2_np, device=dev, dtype=xp.float64)
         d = int(a0.shape[1])
         mu0 = a0.mean(dim=0, keepdim=True)
         mu2 = a2.mean(dim=0, keepdim=True)
@@ -1160,49 +1162,49 @@ def _local_anchor_warp(
         v0 = float((a0c * a0c).sum().item())
         v2 = float((a2c * a2c).sum().item())
         if v0 > 1e-30 and v2 > 1e-30:
-            U_g, _, Vh_g = torch.linalg.svd(a0c.T @ a2c)
-            det_g = torch.linalg.det(U_g @ Vh_g)
-            s_fix = torch.ones(d, device=dev, dtype=torch.float64)
-            s_fix[-1] = torch.where(det_g < 0.0, -1.0, 1.0)
+            U_g, _, Vh_g = xp.linalg.svd(a0c.T @ a2c)
+            det_g = xp.linalg.det(U_g @ Vh_g)
+            s_fix = xp.ones(d, device=dev, dtype=xp.float64)
+            s_fix[-1] = xp.where(det_g < 0.0, -1.0, 1.0)
             R_g = (U_g * s_fix) @ Vh_g
             M_g = math.sqrt(v2 / v0) * R_g
         else:
-            M_g = torch.eye(d, device=dev, dtype=torch.float64)
+            M_g = xp.eye(d, device=dev, dtype=xp.float64)
 
         chunk = max(1024, min(32768, 64_000_000 // max(na, 1)))
         if na < d + 1 or v0 <= 1e-30:
             for start in range(0, n_pts, chunk):
                 sl = slice(start, min(start + chunk, n_pts))
-                yqc = torch.as_tensor(Y_pts[sl], device=dev, dtype=torch.float64) - mu0
+                yqc = xp.as_tensor(Y_pts[sl], device=dev, dtype=xp.float64) - mu0
                 out[sl] = (mu2 + yqc @ M_g).cpu().numpy().astype(Y_pts.dtype, copy=False)
             return out
 
         nn_a0 = _anchor_nn_sq(a0c)
         nn_a2 = _anchor_nn_sq(a2c)
         scale_g2 = (v2 / v0) if v2 > 1e-30 else 1.0
-        tau_g = float(torch.median(nn_a0).item()) * scale_g2
+        tau_g = float(xp.median(nn_a0).item()) * scale_g2
         eps_r = max(1e-4 * tau_g, 1e-30)
         a0c_g = a0c @ M_g
         kw_eff = min(int(kw), na)
         kw_f = float(kw_eff)
-        eye_d = torch.eye(d, device=dev, dtype=torch.float64).unsqueeze(0) if d != 2 else None
+        eye_d = xp.eye(d, device=dev, dtype=xp.float64).unsqueeze(0) if d != 2 else None
 
         for start in range(0, n_pts, chunk):
             sl = slice(start, min(start + chunk, n_pts))
-            yqc = torch.as_tensor(Y_pts[sl], device=dev, dtype=torch.float64) - mu0
-            d2_all = torch.cdist(yqc, a0c).square()
-            _, idx = torch.topk(d2_all, k=kw_eff, dim=1, largest=False)
+            yqc = xp.as_tensor(Y_pts[sl], device=dev, dtype=xp.float64) - mu0
+            d2_all = xp.cdist(yqc, a0c).square()
+            _, idx = xp.topk(d2_all, k=kw_eff, dim=1, largest=False)
             p_nb = a0c[idx]
             p_nb_g = a0c_g[idx]
             q_nb = a2c[idx]
 
             vals = (yqc.unsqueeze(1) - p_nb).square().sum(dim=2)
             d2_q0 = (q_nb - q_nb[:, :1, :]).square().sum(dim=2)
-            sig0 = torch.minimum(
-                vals[:, -1:], kw_f * torch.maximum(vals[:, :1], nn_a0[idx[:, 0]].unsqueeze(1))
+            sig0 = xp.minimum(
+                vals[:, -1:], kw_f * xp.maximum(vals[:, :1], nn_a0[idx[:, 0]].unsqueeze(1))
             ).clamp_min(1e-30)
             sig2 = (kw_f * nn_a2[idx[:, 0]].unsqueeze(1)).clamp_min(1e-30)
-            w = torch.exp(-(vals - vals[:, :1]) / sig0) / (1.0 + d2_q0 / sig2).square()
+            w = xp.exp(-(vals - vals[:, :1]) / sig0) / (1.0 + d2_q0 / sig2).square()
             w = w / w.sum(dim=1, keepdim=True).clamp_min(1e-30)
 
             p_star_g = (w.unsqueeze(2) * p_nb_g).sum(dim=1)
@@ -1219,10 +1221,10 @@ def _local_anchor_warp(
                 denom = mu_pg + eps_r
                 a_loc = (c_re + eps_r) / denom
                 b_loc = c_im / denom
-                y_mls_c = q_star + torch.stack(
+                y_mls_c = q_star + xp.stack(
                     [a_loc * dy_g[:, 0] - b_loc * dy_g[:, 1], b_loc * dy_g[:, 0] + a_loc * dy_g[:, 1]], dim=1
                 )
-                dq_hat = torch.stack(
+                dq_hat = xp.stack(
                     [
                         a_loc.unsqueeze(1) * dp_g[:, :, 0] - b_loc.unsqueeze(1) * dp_g[:, :, 1],
                         b_loc.unsqueeze(1) * dp_g[:, :, 0] + a_loc.unsqueeze(1) * dp_g[:, :, 1],
@@ -1230,15 +1232,15 @@ def _local_anchor_warp(
                     dim=2,
                 )
             else:
-                H = torch.einsum("bk,bki,bkj->bij", w, dp_g, dq) + eps_r * eye_d
-                U_l, S_l, Vh_l = torch.linalg.svd(H)
-                det_l = torch.linalg.det(U_l @ Vh_l)
-                sgn = torch.ones((len(yqc), d), device=dev, dtype=torch.float64)
-                sgn[:, -1] = torch.where(det_l < 0.0, -1.0, 1.0)
-                R_l = torch.einsum("bik,bk,bkj->bij", U_l, sgn, Vh_l)
+                H = xp.einsum("bk,bki,bkj->bij", w, dp_g, dq) + eps_r * eye_d
+                U_l, S_l, Vh_l = xp.linalg.svd(H)
+                det_l = xp.linalg.det(U_l @ Vh_l)
+                sgn = xp.ones((len(yqc), d), device=dev, dtype=xp.float64)
+                sgn[:, -1] = xp.where(det_l < 0.0, -1.0, 1.0)
+                R_l = xp.einsum("bik,bk,bkj->bij", U_l, sgn, Vh_l)
                 s_loc = (S_l * sgn).sum(dim=1) / (mu_pg + float(d) * eps_r)
-                y_mls_c = q_star + s_loc.unsqueeze(1) * torch.einsum("bi,bij->bj", dy_g, R_l)
-                dq_hat = s_loc[:, None, None] * torch.einsum("bki,bij->bkj", dp_g, R_l)
+                y_mls_c = q_star + s_loc.unsqueeze(1) * xp.einsum("bi,bij->bj", dy_g, R_l)
+                dq_hat = s_loc[:, None, None] * xp.einsum("bki,bij->bkj", dp_g, R_l)
 
             v_num = (w * (dq - dq_hat).square().sum(dim=2)).sum(dim=1)
             v_res = v_num / (1.0 - (w * w).sum(dim=1)).clamp_min(1e-30)
@@ -1372,7 +1374,7 @@ def _partial_fit_joint(model, X_new, *, n_update_epochs: int | None, atlas_size:
                     y_ref_np[:n_keep] = Y_all_proj[keep_idx]
                 if n_add_atlas > 0:
                     y_ref_np[n_keep:] = Y_all_proj[N_old + add_idx]
-                model._Y_ref = torch.from_numpy(y_ref_np)
+                model._Y_ref = xp.from_numpy(y_ref_np)
         model.embedding_ = Y_all_proj
     else:
         # Model was already an atlas (old non-atlas features are not stored): transfer smooth 2-D
@@ -1393,7 +1395,7 @@ def _partial_fit_joint(model, X_new, *, n_update_epochs: int | None, atlas_size:
             if n_add_atlas > 0 and model._Y_ref.shape[0] == n_keep + n_add_atlas:
                 y_ref_np = model._Y_ref.numpy().copy()
                 y_ref_np[n_keep:] = Y_new_proj[add_idx]
-                model._Y_ref = torch.from_numpy(y_ref_np)
+                model._Y_ref = xp.from_numpy(y_ref_np)
         model.embedding_ = np.concatenate([Y_old_updated, Y_new_proj], axis=0)
     model._dev_cache = None
     return model

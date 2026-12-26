@@ -17,10 +17,10 @@ from __future__ import annotations
 
 import math
 
-import torch
+from . import _arrays as xp
 
 from ._apart import _DISTANCES, products, products_source
-from ._cuda import compile_ahead
+from ._cuda import capacity, compile_ahead
 from ._map_tree import MapTree, source
 from ._opt_cuda import _get_driver, _launch_ex
 
@@ -182,7 +182,7 @@ extern "C" __global__ void chart(const float* __restrict__ products, const float
 
 
 def _source(name: bytes, k: int, dim: int) -> str:
-    return f"#define K {k}\n#define DIM {dim}\n" + {b"climb": _CLIMB, b"chart": _CHART}[name]
+    return f"#define K {capacity(k)}\n#define DIM {dim}\n" + {b"climb": _CLIMB, b"chart": _CHART}[name]
 
 
 def kernel_sources(N: int, k: int, dim: int = 2) -> list[str]:
@@ -209,7 +209,7 @@ class FinishedMap:
     of X are the new rows themselves: a batch that joins the map (`batch=True` in `place`). copied: the share of its original in the place of every row that was placed last.
     """
 
-    def __init__(self, X: torch.Tensor | None, Y: torch.Tensor, spacing: torch.Tensor, listed: torch.Tensor, k: int):
+    def __init__(self, X: xp.Tensor | None, Y: xp.Tensor, spacing: xp.Tensor, listed: xp.Tensor, k: int):
         self.X, self.Y, self.spacing, self.listed = X, Y.contiguous(), spacing.to(Y.dtype), listed.to(Y.dtype)
         if self.Y.is_cuda and _get_driver() is not None:
             compile_ahead(self.Y.get_device(), [(s, False) for s in kernel_sources(len(Y), k, Y.shape[1])])
@@ -217,9 +217,9 @@ class FinishedMap:
         self.radius2 = self.tree.radius2(k)
         self.largest = max(abs(float(v)) for v in X.aminmax()) if X is not None and X.numel() else 0.0
 
-    @torch.no_grad()
-    def place(self, x: torch.Tensor | None, idx: torch.Tensor, d: torch.Tensor, steps: int, *, gram: bool = False,
-              batch: bool = False) -> tuple[torch.Tensor, torch.Tensor | None]:
+    @xp.no_grad()
+    def place(self, x: xp.Tensor | None, idx: xp.Tensor, d: xp.Tensor, steps: int, *, gram: bool = False,
+              batch: bool = False) -> tuple[xp.Tensor, xp.Tensor | None]:
         """Places of new rows with the features x, and, if asked for, dy/dx (dy/dx)^T there: the slope of the chart.
 
         idx, d: their k nearest fitted rows in the data and the distances, inf where there is none; a copy is at the distance 0. Without features there is no chart, and the kernel of the map itself,
@@ -243,7 +243,7 @@ class FinishedMap:
         rows = min(2 * k, _ROWS, len(Y) - batch)
         ids = self.tree.nearest(out, rows + batch).long()
         if batch:                                                                        # a row is no witness for its own place
-            other = ids != torch.arange(len(self.X), len(Y), device=Y.device)[:, None]
+            other = ids != xp.arange(len(self.X), len(Y), device=Y.device)[:, None]
             other[:, -1] &= ~other.all(1)
             ids = ids[other].view(M, rows)
         slope = Y.new_empty((M, dim, dim)) if gram else None
@@ -252,7 +252,7 @@ class FinishedMap:
             s = slice(a, a + step)
             ids_s = ids[s].contiguous()
             if batch:
-                neigh_max = torch.where(ids_s < len(X), self.largest, batch_max[(ids_s - len(X)).clamp_min(0)]).amax(1)
+                neigh_max = xp.where(ids_s < len(X), self.largest, batch_max[(ids_s - len(X)).clamp_min(0)]).amax(1)
                 reach_s = (batch_max[s] + neigh_max).clamp_(1e-30)
             else:
                 reach_s = reach[s]
@@ -260,14 +260,14 @@ class FinishedMap:
             _run(b"chart", rows, dim, (products(x, X, ids_s, weight, reach_s, a), weight, reach_s, near[s], Y, ids_s, origin[s], copy[s], out[s], None if slope is None else slope[s]), (len(weight), rows, dim))
         return out, slope
 
-    def _weights(self, place: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    def _weights(self, place: xp.Tensor, ids: xp.Tensor) -> xp.Tensor:
         """How much every one of these rows, nearest first, counts in the chart at `place`, 1 in all; all alike if they are at the same distance."""
         rows = ids.shape[1]
         gap = (place[:, None] - self.Y[ids]).square().sum(2)
         far = gap[:, -1]
         for at in ((rows - 1) >> 1, (rows - 1) >> 2):
             r = rows / (at + 1) * gap[:, at]
-            far = torch.where(r > 0.0, torch.minimum(far, r), far)
+            far = xp.where(r > 0.0, xp.minimum(far, r), far)
         weight = (1.0 - gap / far[:, None]).clamp_min(0.0)
         total = weight.sum(1, keepdim=True)
-        return torch.where(total > 1e-6, weight / total, 1.0 / rows)
+        return xp.where(total > 1e-6, weight / total, 1.0 / rows)

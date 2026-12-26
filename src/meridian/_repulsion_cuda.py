@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import struct
 
-import torch
+from . import _arrays as xp
 
 from ._opt_cuda import _launch_ex
 
@@ -30,6 +30,88 @@ _SIZES = {
 }
 _POINT = {"cuda": 2.0, "cpu": 0.5}
 _START = {"cuda": 3e7, "cpu": 5e5}
+
+# Exact comparisons and rounded arithmetic. Keep these out of the fast
+# math unit: a denormal coordinate or a rounded boundary must stay put.
+_BOUNDARY = r"""
+__device__ __forceinline__ unsigned rank_of(float x) {
+    unsigned b=__float_as_uint(x);
+    return (int)b<0 ? ~b : (b^0x80000000u);
+}
+extern "C" __global__ void extent(const float2* y, const double* bounds,
+        unsigned char* outside, unsigned* totals, int n) {
+    unsigned x0=0,y0=0,x1=0,y1=0,far=0,bad=0;
+    for(long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x; i<n;
+        i+=(long long)gridDim.x*blockDim.x) {
+        float2 p=y[i];
+        bad|=!isfinite(p.x)||!isfinite(p.y);
+        unsigned x=rank_of(p.x), z=rank_of(p.y);
+        x0=max(x0,~x);y0=max(y0,~z);x1=max(x1,x);y1=max(y1,z);
+        if(bounds) {
+            bool f=p.x<bounds[0]||p.y<bounds[1]||p.x>bounds[2]||p.y>bounds[3];
+            outside[i]=f;
+            far+=f;
+        }
+    }
+    #pragma unroll
+    for(int d=16;d>0;d/=2){
+        x0=max(x0,__shfl_down_sync(0xffffffffu,x0,d));
+        y0=max(y0,__shfl_down_sync(0xffffffffu,y0,d));
+        x1=max(x1,__shfl_down_sync(0xffffffffu,x1,d));
+        y1=max(y1,__shfl_down_sync(0xffffffffu,y1,d));
+        bad|=__shfl_down_sync(0xffffffffu,bad,d);
+        far+=__shfl_down_sync(0xffffffffu,far,d);
+    }
+    if(!(threadIdx.x%32)){
+        atomicMax(totals,x0);atomicMax(totals+1,y0);
+        atomicMax(totals+2,x1);atomicMax(totals+3,y1);
+        if(far)atomicAdd(totals+4,far);
+        if(bad)atomicExch(totals+5,1u);
+    }
+}
+
+// Round each product before adding the charged force. Fuse storage, not
+// multiply-adds; use exactly the same operation order as the array formula.
+extern "C" __global__ void local_fields(const unsigned char* out, float* pot,
+        float* held, const float* charge, float* pot_c, float2* grad,
+        const float2* grad_c, int n, float self, float rate) {
+    long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n)return;
+    if(held && held[i]<0)held[i]=0;
+    pot[i]-=out[i]?0.f:self;
+    if(charge){
+        float c=charge[i];
+        if(pot_c)pot_c[i]-=__fmul_rn(out[i]?0.f:c,self);
+        if(grad_c){
+            float2 a=grad[i],b=grad_c[i];
+            grad[i]=make_float2((__fmul_rn(c,a.x)+b.x)*rate,(__fmul_rn(c,a.y)+b.y)*rate);
+        }
+    }
+}
+"""
+
+
+def _extent(y, limits):
+    """The extrema and which rows have left the box, in a single traversal."""
+    n = len(y)
+    if y.shape != (n, 2) or y.dtype != xp.float32 or not y.is_contiguous():
+        raise ValueError("Expected a contiguous float32 map with two columns")
+    mask = None if limits is None else xp.empty(n, device=y.device, dtype=xp.bool)
+    data = xp.zeros(6, device=y.device, dtype=xp.int32)
+    # Balance the sequential work in a lane with the final atomic reduction.
+    blocks = min((n + 255) // 256, math.isqrt(n) + 1)
+    if not _launch_ex(_BOUNDARY, b"extent", (y, limits, mask, data), (n,), blocks, 256):
+        raise RuntimeError("CUDA kernel launch failed")
+    a, b, c, d, far, bad = data.tolist()
+    if bad:
+        raise FloatingPointError("The map contains non-finite coordinates")
+
+    def bits(k):
+        return k & 0x7fffffff if k < 0 else k ^ 0xffffffff
+
+    ext = struct.unpack("4f", struct.pack("4I", bits(~a), bits(~b), bits(c), bits(d)))
+    return ext, mask, far
+
 
 _SRC = r"""
 // Subtract a common float32 origin first. This keeps a narrow cloud at
@@ -593,28 +675,28 @@ class MeshCrowdingFallback(RuntimeError):
 class PatchNormaliser:
     """Mean potential of the patches of a row, each taken over at least a typical patch's worth of rows."""
 
-    def __init__(self, idx: torch.Tensor, B: torch.Tensor, between: torch.Tensor, projection=None):
+    def __init__(self, idx: xp.Tensor, B: xp.Tensor, between: xp.Tensor, projection=None):
         n, dev = len(between), B.device
         self.idx, self.B, self.projection = idx, B, projection
-        self.mass = self._per_patch(torch.ones(len(B), device=dev), n).clamp_min(1e-6)
-        eye, m = torch.eye(n, device=dev, dtype=torch.float64), torch.diag(self.mass)
+        self.mass = self._per_patch(xp.ones(len(B), device=dev), n).clamp_min(1e-6)
+        eye, m = xp.eye(n, device=dev, dtype=xp.float64), xp.diag(self.mass)
         S = between.double() + 1e-12 * eye
         lhs = m + (len(B) / n) * (eye - S / S.sum(1, keepdim=True))
         if dev.type == "cpu":
             from ._cpu import det_solve
             self.mix = det_solve(lhs, m)
         else:
-            self.mix = torch.linalg.solve(lhs, m)
+            self.mix = xp.linalg.solve(lhs, m)
 
     def _per_patch(self, x, n, step: int = 1 << 20):
         if self.projection is not None:
             return self.projection.total(x)
-        total = torch.zeros(n, device=x.device, dtype=torch.float64)
+        total = xp.zeros(n, device=x.device, dtype=xp.float64)
         for a in range(0, len(x), step):
             total.index_add_(0, self.idx[a:a + step].reshape(-1).long(), (self.B[a:a + step] * x[a:a + step, None]).reshape(-1).double())
         return total
 
-    def __call__(self, pot: torch.Tensor, step: int = 1 << 20) -> torch.Tensor:
+    def __call__(self, pot: xp.Tensor, step: int = 1 << 20) -> xp.Tensor:
         m = self.mass
         p_vec = self._per_patch(pot, len(m)) / m
         if pot.device.type == "cpu":
@@ -625,10 +707,10 @@ class PatchNormaliser:
             mean = self.mix @ p_vec
             a = ((m / mean.clamp_min(1e-300)) @ self.mix / m).float()
         if self.projection is not None:
-            out = torch.empty_like(pot)
+            out = xp.empty_like(pot)
             self.projection.spread(a, out, 0.0, 1.0)
             return out
-        out = torch.empty_like(pot)
+        out = xp.empty_like(pot)
         for i in range(0, len(pot), step):
             idx = self.idx[i:i + step].long()
             out[i:i + step] = (a.index_select(0, idx.reshape(-1)).view_as(idx) * self.B[i:i + step]).sum(1)
@@ -639,76 +721,123 @@ def _box(mid, sites, h, dev):
     anchor = struct.unpack("ff", struct.pack("ff", *mid))
     half = 0.5 * (sites - 1) * h
     local = [(m - a) - half for m, a in zip(mid, anchor)]
-    return torch.tensor([*local, h, *anchor], device=dev, dtype=torch.float32)
+    return xp.tensor([*local, h, *anchor], device=dev, dtype=xp.float32)
 
 
 class _Grid:
     """A real plane, its scalar Green function and optionally its held-count channel (CUDA)."""
 
-    def __init__(self, n, dev):
+    def __init__(self, n, dev, basis):
         self.n = n
-        self.rho = torch.empty((n, n), device=dev)
-        x = torch.fft.fftfreq(n, dtype=torch.float64, device=dev)
+        self.rho = xp.empty((n, n), device=dev)
+        # Only the two one-dimensional spline tables are immutable and
+        # independent of geometry. Share them within this solve, never
+        # a plane, a deposited mass or a box from another iteration.
+        if n not in basis:
+            basis[n] = self._coefficients(n, dev)
+        self.weight, self.condition = basis[n]
+
+    @staticmethod
+    def _coefficients(n, dev):
+        x = xp.fft.fftfreq(n, dtype=xp.float64, device=dev)
         t = 2.0 * math.pi * x
         mass = (2416.0 + 2.0 * (1191.0 * t.cos() + 120.0 * (2 * t).cos() + (3 * t).cos())) / 5040.0
-        self.weight = (torch.sinc(x).pow(4) / mass).square().float()
-        self.condition = (35.0 / (18.0 + 16.0 * t.cos() + (2 * t).cos())).float()
+        weight = (xp.sinc(x).pow(4) / mass).square().float()
+        condition = (35.0 / (18.0 + 16.0 * t.cos() + (2 * t).cos())).float()
+        return weight, condition
 
     def position(self, box, h, outer=0.0):
         self.box, self.h, self.outer = box, h, outer
         self.kernel = self.kernel2 = None
 
     def _forward(self):
-        spec = torch.fft.rfft2(self.rho)
-        return spec if spec.stride() == (1, self.n) else spec.T.contiguous().T
+        return _spectrum(self.rho)
 
     def transform(self, owner, k):
-        n, plane = self.n, self.rho
-        inv = 1.0 / (_CUT * self.h) ** 2
-        owner._run(b"radial", (plane,), (n, k, self.h ** 2, inv, self.outer), (n * n + 255) // 256)
-        spec = self._forward()
-        out = torch.empty_strided(spec.shape, spec.stride(), dtype=spec.real.dtype, device=spec.device)
-        owner._run(b"spectrum", (spec, self.weight, out), (n,), (out.numel() + 255) // 256)
+        n = self.n
+        out = xp.empty_strided((n, n // 2 + 1), (1, n), dtype=xp.float32, device=self.rho.device)
+        args = self.rho, self.weight, out
+        scales = self.h ** 2, 1.0 / (_CUT * self.h) ** 2, self.outer
+        if xp.native():
+            from ._native.commands import emit
+            emit(_radial, args, scales, (k,))
+        else:
+            _radial(*args, *scales, k)
         return out
 
     def apply(self, owner, Y, out, charge, grad, pot, held, sorted_rows, add, value_only, keep):
-        n, N = self.n, owner.N
         if self.kernel is None:
             self.kernel = self.transform(owner, 1)
         if held is not None and self.kernel2 is None:
             self.kernel2 = self.transform(owner, 2)
-        self.rho.zero_()
-        if sorted_rows is None:
-            owner._run(b"spread", (Y, out, self.box, charge, self.rho), (N, n))
-        else:
-            S, stop = sorted_rows
-            owner._run(b"deposit", (S, self.box, charge, stop, self.rho), (n,))
-        spectrum = self._forward()
-        if held is not None:
-            phi = torch.fft.irfft2(spectrum * self.kernel2).contiguous()
-            owner._run(b"gather_value", (Y, out, self.box, phi, held), (N, n, 0.0 if add else owner.held_0, add))
-            del phi
-        data = torch.fft.irfft2(spectrum * self.kernel).contiguous() if keep and not value_only else None
-        condition = None if value_only else self.condition
-        owner._run(b"condition", (spectrum, self.kernel, condition), (n,), (spectrum.numel() + 255) // 256)
-        phi = torch.fft.irfft2(spectrum).contiguous()
-        if value_only:
-            owner._run(b"gather_value", (Y, out, self.box, phi, pot), (N, n, 0.0, add))
-            return phi
-        owner._run(b"compact", (Y, out, self.box, phi, grad, pot), (N, n, add))
-        return data
+        S, stop = sorted_rows if sorted_rows is not None else (None, None)
+        args = (Y, out, charge, grad, pot, held, S, stop, self.box, self.rho, self.kernel,
+                self.kernel2 if held is not None else None, self.condition)
+        held_0 = 0.0 if add else owner.held_0
+        # A retained field must outlive the call that allocates it. Record
+        # only the ordinary force updates that need no returned storage.
+        if xp.native() and not value_only and not keep:
+            from ._native.commands import emit
+            emit(_plane, args, (held_0,), (add, value_only, keep))
+            return None
+        return _plane(*args, held_0, add, value_only, keep)
+
+
+def _spectrum(plane):
+    spec = xp.fft.rfft2(plane)
+    return spec if spec.stride() == (1, len(plane)) else spec.T.contiguous().T
+
+
+def _mesh_run(name, tensors, scalars, count):
+    if not _launch_ex(_SRC, name, tensors, scalars, (count + 255) // 256, 256, fast_math=True):
+        raise RuntimeError("CUDA kernel launch failed")
+
+
+def _radial(plane, weight, out, h2, inv, outer, k):
+    n = len(plane)
+    _mesh_run(b"radial", (plane,), (n, k, h2, inv, outer), n * n)
+    spec = _spectrum(plane)
+    _mesh_run(b"spectrum", (spec, weight, out), (n,), out.numel())
+
+
+def _plane(Y, out, charge, grad, pot, held, S, stop, box, plane, kernel, kernel2, condition,
+           held_0, add, value_only, keep):
+    N, n = len(Y), len(plane)
+    plane.zero_()
+    if S is None:
+        _mesh_run(b"spread", (Y, out, box, charge, plane), (N, n), N)
+    else:
+        _mesh_run(b"deposit", (S, box, charge, stop, plane), (n,), N)
+    spectrum = _spectrum(plane)
+    if held is not None:
+        phi = xp.fft.irfft2(spectrum * kernel2).contiguous()
+        _mesh_run(b"gather_value", (Y, out, box, phi, held), (N, n, held_0, add), N)
+        del phi
+    data = xp.fft.irfft2(spectrum * kernel).contiguous() if keep and not value_only else None
+    cond = None if value_only else condition
+    _mesh_run(b"condition", (spectrum, kernel, cond), (n,), spectrum.numel())
+    phi = xp.fft.irfft2(spectrum).contiguous()
+    if value_only:
+        _mesh_run(b"gather_value", (Y, out, box, phi, pot), (N, n, 0.0, add), N)
+        return phi
+    _mesh_run(b"compact", (Y, out, box, phi, grad, pot), (N, n, add), N)
+    return data
 
 
 def _box_tails(Y, limit, block=1 << 22):
     """Both coordinate tails used by the cost comparison, in exact rank order."""
     k = limit + 1
+    if xp.native() and Y.dtype == xp.float32:
+        from ._native.order import tails_float
+
+        return tails_float(Y, k)
     tails = [None, None]
     for a in range(0, len(Y), block):
         x = Y[a:a + block].T.contiguous()
         for j, high in enumerate((False, True)):
             edge = x.topk(min(x.shape[1], k), dim=1, largest=high).values
             if tails[j] is not None:
-                both = torch.cat((tails[j], edge), dim=1)
+                both = xp.cat((tails[j], edge), dim=1)
                 edge = both.topk(min(both.shape[1], k), dim=1, largest=high).values
             tails[j] = edge
     return tuple(t.T.tolist() for t in tails)
@@ -717,18 +846,19 @@ def _box_tails(Y, limit, block=1 << 22):
 class CauchyRepulsion2D:
     """rep, Z = self(Y): gradient of the push's part of the objective, and Z (1-element device float64 tensor)."""
 
-    def __init__(self, N: int, dev: torch.device, grid_size: int | None = None, normaliser: PatchNormaliser | None = None, share: "CauchyRepulsion2D | None" = None):
+    def __init__(self, N: int, dev: xp.device, grid_size: int | None = None, normaliser: PatchNormaliser | None = None, share: "CauchyRepulsion2D | None" = None):
         self.N, self.dev, self.normaliser, self.share = int(N), dev, normaliser, share
         self.is_cuda = dev.type == "cuda"
         self.exact_only = False
         self.charge, self.Z = None, 1.0
-        self.nobody = torch.zeros(N, device=dev, dtype=torch.bool) if share is None else share.nobody
-        self.grad = torch.empty((N, 2), device=dev) if share is None else share.grad
-        self.pot = torch.empty(N, device=dev) if share is None else share.pot
-        self.held = torch.empty(N, device=dev) if share is None else share.held
+        self.nobody = xp.zeros(N, device=dev, dtype=xp.bool) if share is None else share.nobody
+        self.grad = xp.empty((N, 2), device=dev) if share is None else share.grad
+        self.pot = xp.empty(N, device=dev) if share is None else share.pot
+        self.held = xp.empty(N, device=dev) if share is None else share.held
         self.cells = None if share is None else share.cells
         self.box = self.count = self.fringe = self.fringe_charge = None
         if self.is_cuda:
+            self.basis = {} if share is None else share.basis
             self.pinned = grid_size is not None
             self.meshes = (1024, finest_mesh(N, "cuda")) if grid_size is None else (max(int(grid_size), _MIN_MESH),) * 2
             self.for_trial = False
@@ -746,13 +876,13 @@ class CauchyRepulsion2D:
         if self.is_cuda:
             self.G = G
             self.mesh = self.outer = self.count = self.box = None
-            self.mesh = _Grid(2 * G, self.dev)
+            self.mesh = _Grid(2 * G, self.dev, self.basis)
         else:
             self.G, self.rho, self.kernel, self.kernel2, self.count, self.box = G, None, None, None, None, None
             self.nc, self.reach, self.sharp = int(math.ceil(G / _CUT_CPU)) + 1, _CUT_CPU, 1.0 / (2.0 * _S * _S)
-            o = torch.arange(2 * G, device=self.dev, dtype=torch.float32)
-            self.offset2 = torch.where(o < G, o, o - 2 * G).square_()
-            self.sharpen = (6.0 / (4.0 + 2.0 * torch.cos(math.pi * o / G))) ** 2
+            o = xp.arange(2 * G, device=self.dev, dtype=xp.float32)
+            self.offset2 = xp.where(o < G, o, o - 2 * G).square_()
+            self.sharpen = (6.0 / (4.0 + 2.0 * xp.cos(math.pi * o / G))) ** 2
 
     def _set_box(self, lo, hi, max_far: int) -> None:
         self.max_far = max_far
@@ -761,9 +891,9 @@ class CauchyRepulsion2D:
             w += 2.0 * (_MARGIN * w + 1e-3)
             h = self.h = w / (self.G - 6)
             mid = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])]
-            self.limits = torch.tensor([[m - 0.5 * w for m in mid], [m + 0.5 * w for m in mid]], device=self.dev)
+            self.limits = xp.tensor([[m - 0.5 * w for m in mid], [m + 0.5 * w for m in mid]], device=self.dev)
             self.bounds = [m - 0.4999 * w for m in mid] + [m + 0.4999 * w for m in mid]
-            self.box = torch.tensor([m - 0.5 * h * (self.G - 1) for m in mid] + [h], device=self.dev, dtype=torch.float32)
+            self.box = xp.tensor([m - 0.5 * h * (self.G - 1) for m in mid] + [h], device=self.dev, dtype=xp.float32)
             self.near = h > _H_RESOLVED
             self.kernel = self.kernel2 = None
             return
@@ -778,7 +908,7 @@ class CauchyRepulsion2D:
         else:
             w = max(width + 2.0e-3, min(w, (G - 6) / _CUT))
             extent = w
-        self.limits = torch.tensor([[m - 0.5 * w for m in mid], [m + 0.5 * w for m in mid]], device=self.dev, dtype=torch.float64)
+        self.limits = xp.tensor([[m - 0.5 * w for m in mid], [m + 0.5 * w for m in mid]], device=self.dev, dtype=xp.float64)
         n = 2 * G
         guard = int(_CUT) + 2
         a = 2 * guard
@@ -791,7 +921,7 @@ class CauchyRepulsion2D:
         if extent * _CUT > G - 6 and 2 * a <= G:
             H = extent / (a - guard)
             if self.outer is None or self.outer.n != 2 * a:
-                self.outer = _Grid(2 * a, self.dev)
+                self.outer = _Grid(2 * a, self.dev, self.basis)
             self.outer.position(_box(mid, a, H, self.dev), H)
             h, sites, inverse = H * a / n, n, 1.0 / (_CUT * H) ** 2
         else:
@@ -807,20 +937,20 @@ class CauchyRepulsion2D:
         self.pot_0 = b * (1.0 + q * (1.0 + q * (1.0 + q * (1.0 + q * (1.0 + q)))))
         self.held_0 = b * b * (1.0 + q * (2.0 + q * (3.0 + q * (4.0 + q * 5.0))))
 
-    def _outside(self, Y: torch.Tensor) -> torch.Tensor:
+    def _outside(self, Y: xp.Tensor) -> xp.Tensor:
         return ((Y < self.limits[0]) | (Y > self.limits[1])).any(1)
 
-    def _count_cells(self, Y: torch.Tensor, out: torch.Tensor, parts: int = 1):
-        i32 = dict(dtype=torch.int32, device=self.dev)
+    def _count_cells(self, Y: xp.Tensor, out: xp.Tensor, parts: int = 1):
+        i32 = dict(dtype=xp.int32, device=self.dev)
         if self.cells is None and self.share is not None:
             self.cells = self.share.cells
         if self.cells is None:
-            self.cells = (torch.empty(self.N, **i32), torch.empty(self.N, **i32), torch.empty(self.N, **i32), torch.empty((self.N, 2), device=self.dev))
+            self.cells = (xp.empty(self.N, **i32), xp.empty(self.N, **i32), xp.empty(self.N, **i32), xp.empty((self.N, 2), device=self.dev))
             if self.share is not None:
                 self.share.cells = self.cells
         if not self.is_cuda:
             if self.count is None:
-                self.count = torch.empty(self.nc * self.nc + 1, **i32)
+                self.count = xp.empty(self.nc * self.nc + 1, **i32)
             self.count.zero_()
             self._run(b"count_cells", (Y, out, self.box, self.count, *self.cells[:2]), (self.N, self.nc, self.reach))
             return self.count
@@ -828,18 +958,18 @@ class CauchyRepulsion2D:
         if size * size >= 1 << 31:
             raise MeshCrowdingFallback("cell table exceeds 32-bit indexing")
         if self.count is None or len(self.count) < size * size + 1:
-            self.count = torch.empty(size * size + 1, **i32)
+            self.count = xp.empty(size * size + 1, **i32)
         counts = self.count[:size * size + 1].zero_()
         self._run(b"count_cells", (Y, out, self.box, counts, *self.cells[:2]), (self.N, size, _CUT / parts))
         return counts
 
-    def _direct_pairs(self, Y: torch.Tensor, out: torch.Tensor) -> float:
+    def _direct_pairs(self, Y: xp.Tensor, out: xp.Tensor) -> float:
         if not self.near:
             return 0.0
         counts = self._count_cells(Y, out)
         return 9.0 * float(counts[:-1].double().square().sum())
 
-    def _direct_pairs_at(self, Y: torch.Tensor, out: torch.Tensor, G: int, lo, hi) -> float:
+    def _direct_pairs_at(self, Y: xp.Tensor, out: xp.Tensor, G: int, lo, hi) -> float:
         """Estimate direct near-pair count at mesh size G without reallocating self.mesh or cuFFT plans."""
         width = max(hi[0] - lo[0], hi[1] - lo[1])
         mid = [float(a + (b - a) * 0.5) for a, b in zip(lo, hi)]
@@ -876,10 +1006,10 @@ class CauchyRepulsion2D:
     def _set_exact_cpu(self) -> None:
         self.G, self.nc, self.near, self.reach, self.sharp, self.max_far, self.width = 0, 1, True, 1e18, 0.0, 0, math.inf
         self.rho = self.kernel = self.kernel2 = self.count = None
-        self.box = torch.tensor([0.0, 0.0, 1.0], device=self.dev)
-        self.order = torch.arange(self.N, device=self.dev, dtype=torch.int32), torch.tensor([self.N], device=self.dev, dtype=torch.int32)
+        self.box = xp.tensor([0.0, 0.0, 1.0], device=self.dev)
+        self.order = xp.arange(self.N, device=self.dev, dtype=xp.int32), xp.tensor([self.N], device=self.dev, dtype=xp.int32)
 
-    def _fit(self, Y: torch.Tensor, lo: list[float], hi: list[float]) -> torch.Tensor:
+    def _fit(self, Y: xp.Tensor, lo: list[float], hi: list[float]) -> xp.Tensor:
         if not self.is_cuda:
             N, start, exact = self.N, _START["cpu"], float(self.N) ** 2
             best, n, pairs = (exact if self.exact else math.inf, 0, None, None, 0, None), 0, exact
@@ -936,15 +1066,21 @@ class CauchyRepulsion2D:
             else:
                 if lows is None:
                     lows, highs = _box_tails(Y, n_lim)
-                a, b = lows[n], highs[n]
+                # Convert just the ranks used by the planner, retaining
+                # double arithmetic for the extrema and admission test.
+                a, b = list(map(float, lows[n])), list(map(float, highs[n]))
                 worth = 2.0 * max(b[0] - a[0], b[1] - a[1]) < span0
             if worth:
-                mid = [float(u + (v - u) * 0.5) for u, v in zip(a, b)]
-                w_c = max(b[0] - a[0], b[1] - a[1])
-                w_c += 2.0 * (_MARGIN * w_c + 1.0e-3)
-                lim = torch.tensor([[m - 0.5 * w_c for m in mid], [m + 0.5 * w_c for m in mid]], device=self.dev, dtype=torch.float64)
-                out_c = ((Y < lim[0]) | (Y > lim[1])).any(1)
-                n_far = int(out_c.sum().item())
+                # n=0 uses the exact extrema. The window expands both
+                # sides, so no comparison against it can reject a point.
+                out_c, n_far = self.nobody, 0
+                if n:
+                    mid = [float(u + (v - u) * 0.5) for u, v in zip(a, b)]
+                    w_c = max(b[0] - a[0], b[1] - a[1])
+                    w_c += 2.0 * (_MARGIN * w_c + 1.0e-3)
+                    lim = xp.tensor([[m - 0.5 * w_c for m in mid], [m + 0.5 * w_c for m in mid]], device=self.dev, dtype=xp.float64)
+                    out_c = ((Y < lim[0]) | (Y > lim[1])).any(1)
+                    n_far = int(out_c.sum().item())
                 far_cost = 2.0 * float(n_far) * N
                 for G in cand_sizes:
                     t_est = _transforms(G, "cuda") + 4.0 * start
@@ -996,8 +1132,8 @@ class CauchyRepulsion2D:
     def add_cost(self, A, row, displacement, member, first, last, width, weight, out):
         self._trials(A, row, out, None, displacement, member, first, last, width, weight)
 
-    def _potential_at_cpu(self, Q: torch.Tensor, charged: bool) -> torch.Tensor:
-        out = torch.empty(len(Q), device=self.dev)
+    def _potential_at_cpu(self, Q: xp.Tensor, charged: bool) -> xp.Tensor:
+        out = xp.empty(len(Q), device=self.dev)
         phi, charge = (self.phi_c, self.sorted_charge) if charged else (self.phi, None)
         self._run(b"potential_at", (Q, self.sorted if self.near else None, charge, self.end, self.box, phi, out),
                   (len(Q), self.G, 2 * self.G, self.nc, self.reach, self.sharp, int(self.near)), (len(Q) + 255) // 256)
@@ -1005,13 +1141,13 @@ class CauchyRepulsion2D:
             from ._kernels_cpu import add_fringe
             fc = self.fringe_charge if charged else None
             add_fringe(Q.numpy(), self.fringe.numpy(),
-                       fc.numpy() if fc is not None else torch.empty(0, dtype=torch.float32).numpy(),
+                       fc.numpy() if fc is not None else xp.empty(0, dtype=xp.float32).numpy(),
                        out.numpy(), len(Q), len(self.fringe))
         return out
 
-    def cost(self, Q: torch.Tensor, row: torch.Tensor, own: torch.Tensor, own_c: torch.Tensor | None = None) -> torch.Tensor:
+    def cost(self, Q: xp.Tensor, row: xp.Tensor, own: xp.Tensor, own_c: xp.Tensor | None = None) -> xp.Tensor:
         if self.is_cuda:
-            out = torch.empty(len(Q), device=self.dev)
+            out = xp.empty(len(Q), device=self.dev)
             self._trials(Q.contiguous(), row.long().contiguous(), out, own.float().contiguous(), None, None, None, None, 1.0, 1.0)
             return out
         here, here_c, scale = self.here
@@ -1025,27 +1161,27 @@ class CauchyRepulsion2D:
         self.phi = self.phi_c = self.end = self.sorted = self.sorted_charge = self.here = None
         self.fringe = self.fringe_charge = None
 
-    def _spectrum_cpu(self) -> torch.Tensor:
-        return torch.fft.fft(torch.fft.rfft(self.rho, dim=1), n=2 * self.G, dim=0)
+    def _spectrum_cpu(self) -> xp.Tensor:
+        return xp.fft.fft(xp.fft.rfft(self.rho, dim=1), n=2 * self.G, dim=0)
 
-    def _values_cpu(self, spectrum: torch.Tensor) -> torch.Tensor:
-        return torch.fft.irfft(torch.fft.ifft(spectrum, dim=0)[:self.G], n=2 * self.G, dim=1)
+    def _values_cpu(self, spectrum: xp.Tensor) -> xp.Tensor:
+        return xp.fft.irfft(xp.fft.ifft(spectrum, dim=0)[:self.G], n=2 * self.G, dim=1)
 
-    def _transform_cpu(self, order: int) -> tuple[torch.Tensor, float]:
+    def _transform_cpu(self, order: int) -> tuple[xp.Tensor, float]:
         s = (self.offset2[:, None] + self.offset2[None]).mul_(self.h * self.h).add_(1.0)
         K, at_0 = s.pow(-order), 1.0
         if self.near:
             a = 1.0 / (2.0 * (_S * self.h) ** 2)
-            K.mul_(-torch.expm1(-a * s) if order == 1 else 1.0 - torch.exp(-a * s).mul_(1.0 + a * s))
+            K.mul_(-xp.expm1(-a * s) if order == 1 else 1.0 - xp.exp(-a * s).mul_(1.0 + a * s))
             at_0 = -math.expm1(-a) if order == 1 else 1.0 - math.exp(-a) * (1.0 + a)
         del s
-        K = torch.fft.rfft2(K).real.clone()
+        K = xp.fft.rfft2(K).real.clone()
         return K.mul_(self.sharpen[:, None]).mul_(self.sharpen[None, :self.G + 1]), at_0
 
     def _field_cpu(self, Y, out, charge, grad, pot, held=None):
         stride = 2 * self.G
         if self.rho is None:
-            self.rho = torch.empty((self.G, stride), device=self.dev)
+            self.rho = xp.empty((self.G, stride), device=self.dev)
         self.rho.zero_()
         self._run(b"spread", (Y, out, self.box, charge, self.rho), (self.N, stride))
         spectrum = self._spectrum_cpu()
@@ -1067,7 +1203,7 @@ class CauchyRepulsion2D:
         active = [(float(w), float(s)) for w, s in scales if w > 0.0]
         if not active:
             return [], None
-        x0, y0, x1, y1 = torch.cat([Y.amin(0), Y.amax(0)]).tolist()
+        x0, y0, x1, y1 = xp.cat([Y.amin(0), Y.amax(0)]).tolist()
         width = max(x1 - x0, y1 - y0)
         mid = [x0 + (x1 - x0) * 0.5, y0 + (y1 - y0) * 0.5]
         G = self.meshes[0]
@@ -1082,8 +1218,8 @@ class CauchyRepulsion2D:
             return rest, None
         h = spacing(min(s for _, s in wide))
         box = _box(mid, G, h, self.dev)
-        out = torch.zeros(len(Y), dtype=torch.bool, device=Y.device)
-        grid = self.mesh if self.mesh.n == n else _Grid(n, self.dev)
+        out = xp.zeros(len(Y), dtype=xp.bool, device=Y.device)
+        grid = self.mesh if self.mesh.n == n else _Grid(n, self.dev, self.basis)
         grid.rho.zero_()
         if G * G <= len(Y):
             save = self.box, getattr(self, "nc", None)
@@ -1093,17 +1229,17 @@ class CauchyRepulsion2D:
             finally:
                 self.box, self.nc = save
             slot, cell, row, S = self.cells
-            torch.cumsum(offset, 0, dtype=torch.int32, out=offset)
+            xp.cumsum(offset, 0, dtype=xp.int32, out=offset)
             self._run(b"sort_cells", (Y, cell, slot, offset, None, S, row, None), (len(Y),))
             self._run(b"deposit", (S, box, None, offset[-2:], grid.rho), (n,))
         else:
             self._run(b"spread", (Y, out, box, None, grid.rho), (len(Y), n))
         spec = grid._forward()
         num = (spec.numel() + 255) // 256
-        kernel = torch.empty_strided(spec.shape, spec.stride(), dtype=spec.real.dtype, device=self.dev)
-        mix = torch.empty_like(kernel)
-        partial = torch.empty(num, dtype=torch.float64, device=self.dev)
-        Z = torch.empty(len(wide), device=self.dev, dtype=torch.float64)
+        kernel = xp.empty_strided(spec.shape, spec.stride(), dtype=spec.real.dtype, device=self.dev)
+        mix = xp.empty_like(kernel)
+        partial = xp.empty(num, dtype=xp.float64, device=self.dev)
+        Z = xp.empty(len(wide), device=self.dev, dtype=xp.float64)
         gain = Y.new_empty(len(wide), 2)
         for j, (w, s) in enumerate(wide):
             sh2 = (s / h) ** 2
@@ -1115,7 +1251,7 @@ class CauchyRepulsion2D:
             self._run(b"aggregate", (kernel, gain, mix), (n, j), num)
         del partial, kernel
         self._run(b"condition", (spec, mix, None if trial else grid.condition), (n,), num)
-        phi = torch.fft.irfft2(spec).contiguous()
+        phi = xp.fft.irfft2(spec).contiguous()
         if trial:
             return rest, (box, phi, gain, Z)
         self._run(b"compact", (Y, out, box, phi, self.grad, self.pot), (len(Y), n, 0))
@@ -1144,17 +1280,17 @@ class CauchyRepulsion2D:
     def prepare(self, Y, *, normalised):
         self(Y, keep=True, normalised=normalised, _value_only=True)
 
-    @torch.no_grad()
-    def __call__(self, Y: torch.Tensor, count: bool = False, keep: bool = False, renew: bool = False, normalised: bool = True, _value_only: bool = False):
+    @xp.no_grad()
+    def __call__(self, Y: xp.Tensor, count: bool = False, keep: bool = False, renew: bool = False, normalised: bool = True, _value_only: bool = False):
         if not self.is_cuda:
             normalised = normalised and self.normaliser is not None
             if normalised and self.charge is None:
                 self.renewed = self.before = self(Y, normalised=False)[1]
                 self.charge = self.normaliser(self.pot)
-                self.grad_c, self.pot_c = torch.empty_like(self.grad), torch.empty_like(self.pot)
+                self.grad_c, self.pot_c = xp.empty_like(self.grad), xp.empty_like(self.pot)
             out = self.nobody
             if self.G or self.box is None:
-                x0, y0, x1, y1 = torch.cat([Y.amin(0), Y.amax(0)]).tolist()
+                x0, y0, x1, y1 = xp.cat([Y.amin(0), Y.amax(0)]).tolist()
                 if not math.isfinite(x0 + y0 + x1 + y1):
                     raise FloatingPointError("The map contains non-finite coordinates")
                 fits = self.box is not None and 1.5 * max(x1 - x0, y1 - y0) >= self.width
@@ -1180,7 +1316,7 @@ class CauchyRepulsion2D:
                 if self.G:
                     self._count_cells(Y, out)
                     slot, cell, row, S = self.cells
-                    end = torch.cumsum(self.count, 0, dtype=torch.int32)
+                    end = xp.cumsum(self.count, 0, dtype=xp.int32)
                     self._run(b"sort_cells", (Y, cell, slot, end, self.count, S, row), (N,))
                     sorted_charge = None if charge is None else charge[row.long()]
                 else:
@@ -1189,14 +1325,14 @@ class CauchyRepulsion2D:
                 if keep:
                     self.end, self.sorted, self.sorted_charge = end, S, sorted_charge
             if out is not self.nobody:
-                far = out.nonzero().squeeze(1).to(torch.int32)
+                far = out.nonzero().squeeze(1).to(xp.int32)
                 if len(far):
                     if keep:
                         self.fringe = Y[far.long()].contiguous()
                         self.fringe_charge = None if charge is None else charge[far.long()].contiguous()
                     self._run(b"far_on_all", (Y, far, self.grad, self.pot, held, charge, grad_c, pot_c), (N, len(far)))
                     self._run(b"all_on_far", (Y, far, out, self.grad, self.pot, held, charge, grad_c, pot_c), (N, len(far)), blocks=len(far))
-            total = torch.zeros(1, device=self.dev, dtype=torch.float64)
+            total = xp.zeros(1, device=self.dev, dtype=xp.float64)
             self._run(b"finish", (out, self.grad, self.pot, held, charge, grad_c, pot_c, renewed, before, total), (N, float(self.pot_0) if self.G else 0.0))
             safe_total = total.clamp_min(1e-300)
             safe_before = None if before is None else before.clamp_min(1e-300)
@@ -1214,20 +1350,15 @@ class CauchyRepulsion2D:
         if normalised and self.charge is None:
             self(Y, keep=True, normalised=False, _value_only=True)
             self.charge, self.Z_charge, self.Z_last = self.normaliser(self.here[0]), self.Z, self.Z
-            self.grad_c, self.pot_c = torch.empty_like(self.grad), torch.empty_like(self.pot)
+            self.grad_c, self.pot_c = xp.empty_like(self.grad), xp.empty_like(self.pot)
             self.release()
         if normalised:
             self.charge.mul_(self.Z_charge / max(self.Z_last, 1e-300))
             self.Z_charge = self.Z_last
-        x0, y0, x1, y1 = torch.cat([Y.amin(0), Y.amax(0)]).tolist()
-        if not math.isfinite(x0 + y0 + x1 + y1):
-            raise FloatingPointError("The map contains non-finite coordinates")
-        if self.box is None or self.for_trial != keep:
+        current = self.box is not None and self.for_trial == keep
+        (x0, y0, x1, y1), out, n_far = _extent(Y, self.limits if current else None)
+        if not current or 1.5 * max(x1 - x0, y1 - y0) < self.width or n_far > self.max_far:
             self.for_trial = keep
-            out = None
-        else:
-            out = self._outside(Y)
-        if out is None or 1.5 * max(x1 - x0, y1 - y0) < self.width or int(out.sum()) > self.max_far:
             out = self._fit(Y, [x0, y0], [x1, y1])
         N, held = self.N, self.held if count else None
         charge, grad_c, pot_c = (self.charge, self.grad_c, self.pot_c) if normalised else (None, None, None)
@@ -1237,8 +1368,8 @@ class CauchyRepulsion2D:
         if self.near or (_PARTS * self.nc) ** 2 <= N:
             end = self._count_cells(Y, out, _PARTS)
             slot, cell, row, S = self.cells
-            torch.cumsum(end, 0, dtype=torch.int32, out=end)
-            sorted_charge = torch.empty_like(charge) if charge is not None else None
+            xp.cumsum(end, 0, dtype=xp.int32, out=end)
+            sorted_charge = xp.empty_like(charge) if charge is not None else None
             self._run(b"sort_cells", (Y, cell, slot, end, charge, S, row, sorted_charge), (N,))
             sorted_rows = S, end[-2:]
         phi = self._field_cuda(Y, out, None, self.grad, self.pot, held, sorted_rows=sorted_rows, keep=keep, value_only=_value_only)
@@ -1253,7 +1384,7 @@ class CauchyRepulsion2D:
                 self.end, self.sorted_charge = end, sorted_charge
         self.fringe = self.fringe_charge = None
         if self.max_far:
-            far = out.nonzero().squeeze(1).to(torch.int32)
+            far = out.nonzero().squeeze(1).to(xp.int32)
             n_far = len(far)
             if n_far:
                 if keep:
@@ -1261,20 +1392,21 @@ class CauchyRepulsion2D:
                     self.fringe_charge = None if charge is None else charge[far]
                 self._run(b"far_on_all", (Y, far, self.grad, self.pot, held, charge, grad_c, pot_c), (N, n_far))
                 self._run(b"all_on_far", (Y, far, out, self.grad, self.pot, held, charge, grad_c, pot_c), (N, n_far), blocks=n_far)
-        if count:
-            held.clamp_min_(0.0)
-        own = self.pot.sub_((~out) * self.pot_0)
-        self.Z = Z = max(float(own.sum(dtype=torch.float64)), 1e-300)
-        Z_t = torch.tensor([Z], device=self.dev, dtype=torch.float64)
+        args = out, self.pot, held, charge, pot_c if keep else None, self.grad, None if _value_only else grad_c
+        if not _launch_ex(_BOUNDARY, b"local_fields", args, (N, self.pot_0, 1.0 / N), (N + 255) // 256, 256):
+            raise RuntimeError("CUDA kernel launch failed")
+        own = self.pot
+        Z_t = own.sum(dtype=xp.float64).clamp_min_(1e-300).reshape(1)
+        self.Z = Z = float(Z_t.item())
         if keep:
-            self.here = own, None if charge is None else pot_c.sub_((~out) * charge * self.pot_0)
+            self.here = own, pot_c
         if _value_only:
             if charge is not None:
                 self.Z_last = Z
             return None, Z_t
         if charge is None:
             return self.grad.mul_(2.0 / Z), Z_t
-        rep, self.Z_last = self.grad.mul_(charge[:, None]).add_(grad_c).mul_(1.0 / N), Z
+        rep, self.Z_last = self.grad, Z
         if renew:
             self.charge, self.Z_charge = self.normaliser(own), Z
         return rep, Z_t

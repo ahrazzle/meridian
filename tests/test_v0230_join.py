@@ -113,8 +113,10 @@ def test_the_last_step_itself_brings_new_rows_together(device, monkeypatch):
     seen, join = [], _incremental.join
 
     def watched(Y, new, *rest):
-        seen.extend([new.cpu().numpy(), join(Y, new, *rest).cpu().numpy()])
-        return torch.as_tensor(seen[-1], device=new.device)
+        seen.append(new.cpu().numpy().copy())
+        result = join(Y, new, *rest)
+        seen.append(result.cpu().numpy().copy())
+        return result
     monkeypatch.setattr(_incremental, "join", watched)
     X = _groups(3000, groups=8)
     m = MERIDIAN(device=device, seed=0)

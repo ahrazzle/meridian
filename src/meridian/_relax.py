@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 
-import torch
+from . import _arrays as xp
 
 from ._map_tree import MapTree
 from ._opt_cuda import _launch_ex
@@ -67,9 +67,9 @@ extern "C" __global__ void relax(const float2* __restrict__ Y, const float2* __r
 """
 
 
-@torch.no_grad()
-def relax(Y: torch.Tensor, y: torch.Tensor, field, source: torch.Tensor, to: torch.Tensor, weight: torch.Tensor, *, pull: float, push: float, tail: float, steps: int, together: int,
-          settles: bool, rate, cap: float, b1: float, b2: float, still: float) -> torch.Tensor:
+@xp.no_grad()
+def relax(Y: xp.Tensor, y: xp.Tensor, field, source: xp.Tensor, to: xp.Tensor, weight: xp.Tensor, *, pull: float, push: float, tail: float, steps: int, together: int,
+          settles: bool, rate, cap: float, b1: float, b2: float, still: float) -> xp.Tensor:
     """The places y of the new rows after at most `steps` epochs in the map Y, whose rows stay.
 
     field: the push of Y on a mesh (`_FrozenRefField2D`); source, to, weight: the links, from new rows to rows of Y and, from len(Y) on, to new ones; rate(epoch): the longest
@@ -77,12 +77,12 @@ def relax(Y: torch.Tensor, y: torch.Tensor, field, source: torch.Tensor, to: tor
     """
     from .primitives import fft_cauchy_repulsion_2d
     N, M, dev, G = len(Y), len(y), y.device, field.G
-    order, start = source.argsort(stable=True), torch.zeros(M + 1, device=dev, dtype=torch.int64)
-    start[1:] = torch.bincount(source, minlength=M).cumsum(0)
-    to, weight = to[order].to(torch.int32), weight[order].float().contiguous()
-    Y, y = Y.float().contiguous(), y.float().clone(memory_format=torch.contiguous_format)
-    spare, m, v = torch.empty_like(y), torch.zeros_like(y), torch.zeros_like(y)
-    Z, moved, calm, box, among, own = torch.zeros(steps + 2, device=dev, dtype=torch.float64), torch.zeros(steps + 1, device=dev, dtype=torch.float64), 0, {}, None, 0.0
+    order, start = source.argsort(stable=True), xp.zeros(M + 1, device=dev, dtype=xp.int64)
+    start[1:] = xp.bincount(source, minlength=M).cumsum(0)
+    to, weight = to[order].to(xp.int32), weight[order].float().contiguous()
+    Y, y = Y.float().contiguous(), y.float().clone(memory_format=xp.contiguous_format)
+    spare, m, v = xp.empty_like(y), xp.zeros_like(y), xp.zeros_like(y)
+    Z, moved, calm, box, among, own = xp.zeros(steps + 2, device=dev, dtype=xp.float64), xp.zeros(steps + 1, device=dev, dtype=xp.float64), 0, {}, None, 0.0
     for epoch in range(steps + 1):
         if epoch % _LOOK == 1:
             field.follow(y)
@@ -105,8 +105,8 @@ def relax(Y: torch.Tensor, y: torch.Tensor, field, source: torch.Tensor, to: tor
     return y
 
 
-@torch.no_grad()
-def at_rest(placed: torch.Tensor, moved: torch.Tensor, near: torch.Tensor, N: int) -> torch.Tensor:
+@xp.no_grad()
+def at_rest(placed: xp.Tensor, moved: xp.Tensor, near: xp.Tensor, N: int) -> xp.Tensor:
     """The places `moved` of new rows after a relaxation that began at `placed`, less what those of a known kind have moved in common.
 
     The links and the push of a relaxation are not all that holds a finished map: under them alone its own rows would move, in noise far inwards, and new rows that are like
@@ -120,9 +120,9 @@ def at_rest(placed: torch.Tensor, moved: torch.Tensor, near: torch.Tensor, N: in
     """
     (M, k), new = near.shape, near >= N
     several, lack = 1.0 + new.sum(1), 1.0 - (~new).to(placed.dtype).mean(1) * (N + M) / N
-    lack = (lack + torch.where(new, lack[(near - N).clamp_min(0)], 0.0).sum(1)) / several
-    known = torch.erfc(lack.clamp_min(0.0) * (0.5 * several * k * N / M).sqrt())
-    around = torch.cat([torch.arange(M, device=near.device)[:, None], MapTree(placed).nearest(None, min(k, M - 1)).long()], 1)
+    lack = (lack + xp.where(new, lack[(near - N).clamp_min(0)], 0.0).sum(1)) / several
+    known = xp.erfc(lack.clamp_min(0.0) * (0.5 * several * k * N / M).sqrt())
+    around = xp.cat([xp.arange(M, device=near.device)[:, None], MapTree(placed).nearest(None, min(k, M - 1)).long()], 1)
     weight, move = known[around], (moved - placed)[around]
     total = weight.sum(1).clamp_min(1e-12)
     mean = (weight[:, :, None] * move).sum(1) / total[:, None]

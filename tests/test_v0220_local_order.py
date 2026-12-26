@@ -207,3 +207,14 @@ def test_a_factor_of_the_data_changes_nothing():
     assert np.array_equal(a.embedding_, b.embedding_) and np.array_equal(a.embedding_, c.embedding_)
     places = a.transform(X[900:])
     assert np.array_equal(places, b.transform(X[900:] * 0.1)) and np.array_equal(places, c.transform(X[900:] / 10.0))
+
+
+def test_ranks_ascend_n3_k1_single_column_mean_around():
+    """Direct _ranks.ascend() with N=3, k=1 (single column in around) does not IndexError in mean_around."""
+    import torch
+    from meridian._ranks import ascend
+    Y = torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=torch.float32)
+    near = torch.tensor([[1], [0], [0]], dtype=torch.int32)
+    out = ascend(Y, near, k=1, known=1, epochs=10)
+    assert out.shape == (3, 2)
+    assert torch.isfinite(out).all()

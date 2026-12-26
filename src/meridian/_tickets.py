@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 
-import torch
+from . import _arrays as xp
 
 from ._affine import AffineRows
 from ._opt_cuda import _launch_ex
@@ -223,6 +223,10 @@ extern "C" __global__ void direct(const void* X,const double* shift,const double
         scores[p]=make_int2(__float_as_int(s),match.y);
     }
 }
+"""
+
+_PICK = r"""
+constexpr unsigned FULL=0xffffffffu;
 constexpr int S=NSLOT, GROUP=PICK;
 extern "C" __global__ void pick(const int2* scores,const int* ends,const int* member,const int* list,const short* rank,
     int* out,int first,int n,int L,int stride,int off,int need){
@@ -273,14 +277,14 @@ def _run(source, name, tensors, scalars, threads):
 def _jobs(table, teams):
     """Subdivide each (list, team) run into 16-query matrix fragments."""
     labels, _, _, member, ticket = table
-    key = labels[member].long()*teams + torch.div(ticket.long()*teams, len(labels), rounding_mode="floor")
-    size = torch.unique_consecutive(key, return_counts=True)[1]
+    key = labels[member].long()*teams + xp.div(ticket.long()*teams, len(labels), rounding_mode="floor")
+    size = xp.unique_consecutive(key, return_counts=True)[1]
     del key
     end = size.cumsum(0)
     count = (size+_FRAGMENT-1) // _FRAGMENT
-    group = torch.repeat_interleave(count)
-    column = torch.arange(len(group), device=labels.device) - (count.cumsum(0)-count)[group]
-    return torch.stack(((end-size)[group]+column*_FRAGMENT, end[group]), 1).int().contiguous()
+    group = xp.repeat_interleave(count)
+    column = xp.arange(len(group), device=labels.device) - (count.cumsum(0)-count)[group]
+    return xp.stack(((end-size)[group]+column*_FRAGMENT, end[group]), 1).int().contiguous()
 
 
 def _radius(upper, s, d):
@@ -288,10 +292,25 @@ def _radius(upper, s, d):
     # for both sides of a comparison in the serial float sum of squares:
     # subtraction, d positive FMAs and potential underflow in the sum.
     r = upper.kthvalue(s, 1).values
-    eps = (d+8)*torch.finfo(torch.float32).eps
-    tiny = math.sqrt((d+8)*torch.finfo(torch.float32).tiny)
+    eps = (d+8)*xp.finfo(xp.float32).eps
+    tiny = math.sqrt((d+8)*xp.finfo(xp.float32).tiny)
     bound = ((r.double()+2*tiny)/(1.-eps)).float()
-    return torch.nextafter(bound, torch.full_like(bound, math.inf))
+    return xp.nextafter(bound, xp.full_like(bound, math.inf))
+
+
+# In one 32-column strip, each of four lanes owns eight columns.
+_STRIPES = 8
+
+
+_SCAN = (_SCREEN.replace("NSUB", str(_STRIPES)).replace("NCACHED", str(_FRAGMENT))
+                .replace("BLOCK", str(_FRAGMENT)))
+
+
+def _pick_source(s):
+    # Per-lane storage for at least s winners, rounded up to a register
+    # tile. The merger still writes exactly the s requested positions.
+    slots = max(1 << (s-1).bit_length(), _GROUP)
+    return _PICK.replace("NSLOT", str(slots)).replace("PICK", str(_GROUP))
 
 
 def mates(X, table, to, levels):
@@ -307,40 +326,37 @@ def mates(X, table, to, levels):
 
     # One matrix strip has 32 columns, so cannot witness more than 32
     # distinct mates. The scalar order statistic supports the whole shell.
-    if s > 32 or not supported(n, d, dev) or size > torch.iinfo(torch.int16).max:
+    if s > 32 or not supported(n, d, dev) or size > xp.iinfo(xp.int16).max:
         for sc in levels:
             scalar(sc, 0, n)
         return
 
     chunks = (d+31)//32
     pitch = chunks*32
-    # In one 32-column strip, each of four lanes owns eight columns.
-    stripes = 8
-    source = (_SCREEN.replace("NSUB", str(stripes)).replace("NCACHED", str(_FRAGMENT))
-              .replace("BLOCK", str(_FRAGMENT)).replace("NSLOT", str(max(s, _GROUP))).replace("PICK", str(_GROUP)))
+    pick = _pick_source(s)
 
     def run(name, arrays, scalars, count):
-        _run(source, name, arrays, scalars, count)
+        _run(pick if name == b"pick" else _SCAN, name, arrays, scalars, count)
 
-    inv = torch.empty_like(ticket)
-    inv[ticket] = torch.arange(n, device=dev, dtype=torch.int32)
-    rank = torch.full((size, size), m, device=dev, dtype=torch.int16)
-    rank.scatter_(1, near.long(), torch.arange(m, dtype=torch.int16, device=dev).expand(size, m))
-    active = torch.empty(size, device=dev, dtype=torch.int32)
+    inv = xp.empty_like(ticket)
+    inv[ticket] = xp.arange(n, device=dev, dtype=xp.int32)
+    rank = xp.full((size, size), m, device=dev, dtype=xp.int16)
+    rank.scatter_(1, near.long(), xp.arange(m, dtype=xp.int16, device=dev).expand(size, m))
+    active = xp.empty(size, device=dev, dtype=xp.int32)
     cap = min(_CAPACITY, n*32)
-    queue = torch.empty((cap, 2), device=dev, dtype=torch.int32)
-    pos = torch.empty(1, device=dev, dtype=torch.long)
+    queue = xp.empty((cap, 2), device=dev, dtype=xp.int32)
+    pos = xp.empty(1, device=dev, dtype=xp.long)
     code = meta = None
 
     def encode():
-        z = torch.empty((n+(-n)%8, pitch), device=dev, dtype=torch.int8)
-        bound = torch.empty((n, 4), device=dev)
+        z = xp.empty((n+(-n)%8, pitch), device=dev, dtype=xp.int8)
+        bound = xp.empty((n, 4), device=dev)
         step = max(1, (1 << 24) // pitch)
-        zero = torch.zeros(pitch, device=dev)
-        origin = torch.zeros(min(n, step), device=dev, dtype=torch.int32)
+        zero = xp.zeros(pitch, device=dev)
+        origin = xp.zeros(min(n, step), device=dev, dtype=xp.int32)
         for a in range(0, n, step):
             x = X[member[a:a+step].long()]
-            x = torch.nn.functional.pad(x, (0, pitch-d)) if pitch>d else x
+            x = xp.nn.functional.pad(x, (0, pitch-d)) if pitch>d else x
             run(b"encode", (x, zero, None, origin, None, z, bound), (len(x), a, chunks), 4*len(x))
         return z, bound
 
@@ -364,13 +380,13 @@ def mates(X, table, to, levels):
             edges = starts + [n]
 
         def visit(a, b, lo, hi, radius=None):
-            count = torch.empty(hi-lo, device=dev, dtype=torch.int32)
+            count = xp.empty(hi-lo, device=dev, dtype=xp.int32)
             pos.zero_()
             if dense:
                 shared = (code, meta, *table, jobs[a:b])
                 args = (cap, lo, *sc, b-a, chunks)
                 if radius is None:
-                    upper = torch.empty((hi-lo, 4*stripes), device=dev)
+                    upper = xp.empty((hi-lo, 4*_STRIPES), device=dev)
                     run(b"wit", (*shared, upper, None, None, None), args, (b-a)*32)
                     radius = _radius(upper, s, d)
                     del upper
@@ -388,8 +404,8 @@ def mates(X, table, to, levels):
                 visit(a, mid, lo, j, radius[:j-lo] if dense else None)
                 visit(mid, b, j, hi, radius[j-lo:] if dense else None)
                 return
-            ends = count.cumsum(0, dtype=torch.int32)
-            scores = torch.empty((length, 2), device=dev, dtype=torch.int32)
+            ends = count.cumsum(0, dtype=xp.int32)
+            scores = xp.empty((length, 2), device=dev, dtype=xp.int32)
             run(b"direct", (*data, member, queue, ends, count.zero_(), scores), (length, lo, d), length)
             run(b"pick", (scores, ends, member, labels, rank, to),
                 (lo, hi-lo, size, to.shape[1], off, s), (hi-lo)*_GROUP)

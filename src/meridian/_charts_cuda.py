@@ -1,7 +1,7 @@
 """Fused chart steps for CUDA (2D, 3D, and general d <= 32) with continuous nu = 1 + w_iso kernel."""
 from __future__ import annotations
 
-import torch
+from . import _arrays as xp
 
 from ._opt_cuda import _launch_ex
 from ._charts import _CHART_CONST as _CC
@@ -492,15 +492,15 @@ extern "C" __global__ __launch_bounds__(N) void chart_nd_nu(
 """
 
 
-def _prep_chart_vectors(groups: int, dev: torch.device, steps, w_iso):
-    if isinstance(w_iso, torch.Tensor):
-        w_t = w_iso.to(device=dev, dtype=torch.float32).clamp(0.0, 1.0).contiguous()
+def _prep_chart_vectors(groups: int, dev: xp.device, steps, w_iso):
+    if isinstance(w_iso, xp.Tensor):
+        w_t = w_iso.to(device=dev, dtype=xp.float32).clamp(0.0, 1.0).contiguous()
     else:
-        w_t = torch.full((groups,), max(0.0, min(1.0, float(w_iso))), device=dev, dtype=torch.float32)
-    if isinstance(steps, torch.Tensor):
-        s_t = steps.to(device=dev, dtype=torch.int32).contiguous()
+        w_t = xp.full((groups,), max(0.0, min(1.0, float(w_iso))), device=dev, dtype=xp.float32)
+    if isinstance(steps, xp.Tensor):
+        s_t = steps.to(device=dev, dtype=xp.int32).contiguous()
     else:
-        s_t = torch.full((groups,), int(steps), device=dev, dtype=torch.int32)
+        s_t = xp.full((groups,), int(steps), device=dev, dtype=xp.int32)
     return s_t, w_t
 
 
@@ -508,7 +508,7 @@ def optimize_cuda(z, idx, weights, steps, w_iso=0.0):
     if z.shape[1:] != (512, 2):
         return False
     assert idx.shape == weights.shape
-    assert idx.dtype == torch.int64 and z.dtype == weights.dtype == torch.float32
+    assert idx.dtype == xp.int64 and z.dtype == weights.dtype == xp.float32
     s_t, w_t = _prep_chart_vectors(len(z), z.device, steps, w_iso)
     return _launch_ex(_SOURCE, b"chart_nu", (z, idx, weights, s_t, w_t), (int(idx.shape[-1]),),
                       len(z), 512, fast_math=True)
@@ -518,7 +518,7 @@ def optimize_cuda_3d(z, idx, weights, steps, w_iso=0.0):
     if z.shape[1:] != (512, 3):
         return False
     assert idx.shape == weights.shape
-    assert idx.dtype == torch.int64 and z.dtype == weights.dtype == torch.float32
+    assert idx.dtype == xp.int64 and z.dtype == weights.dtype == xp.float32
     s_t, w_t = _prep_chart_vectors(len(z), z.device, steps, w_iso)
     return _launch_ex(_SOURCE_3D, b"chart3d_nu", (z, idx, weights, s_t, w_t), (int(idx.shape[-1]),),
                       len(z), 512, fast_math=True)
@@ -529,10 +529,10 @@ def optimize_cuda_nd(z, idx, weights, steps, w_iso=0.0):
     if not (4 <= d <= 32) or z.shape[1] != 512:
         return False
     assert idx.shape == weights.shape
-    assert idx.dtype == torch.int64 and z.dtype == weights.dtype == torch.float32
+    assert idx.dtype == xp.int64 and z.dtype == weights.dtype == xp.float32
     s_t, w_t = _prep_chart_vectors(len(z), z.device, steps, w_iso)
-    work_cur = torch.empty_like(z)
-    work_rev = torch.empty_like(z)
+    work_cur = xp.empty_like(z)
+    work_rev = xp.empty_like(z)
     src = _SOURCE_ND_TEMPLATE.replace("__DIM__", str(d))
     return _launch_ex(src, b"chart_nd_nu", (z, work_cur, work_rev, idx, weights, s_t, w_t),
                       (int(idx.shape[-1]),), len(z), 512, fast_math=True)

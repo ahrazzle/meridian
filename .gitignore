@@ -5,3 +5,4 @@ __pycache__/
 .runs/
 dist/
 build/
+/src/meridian/_native/sm_*.zip

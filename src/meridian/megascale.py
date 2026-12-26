@@ -11,8 +11,7 @@ import math
 import time
 
 import numpy as np
-from scipy import sparse
-import torch
+from . import _arrays as xp
 
 from ._atlas import AtlasIndex
 from ._metrics import normalize_chunk_torch, normalize_rows_float32, preprocess_fit_stats
@@ -28,6 +27,7 @@ def _choose_atlas_weighted(x, size, device, seed, metric="euclidean"):
     sqrt(n_cell), and computes exact post-stratified Horvitz-Thompson weights
     w_tilde_i = (size / N) * (n_{c(i)} / m_{c(i)}) summing to `size`.
     """
+    from scipy import sparse
     n = int(x.shape[0])
     d = int(x.shape[1])
     is_sp = sparse.issparse(x)
@@ -47,7 +47,7 @@ def _choose_atlas_weighted(x, size, device, seed, metric="euclidean"):
 
     x_mean, x_scale = preprocess_fit_stats(x_cb, metric)
     u_cb = normalize_rows_float32(x_cb, metric, x_mean, x_scale)
-    pts_cb = torch.as_tensor(u_cb, device=device, dtype=torch.float32)
+    pts_cb = xp.as_tensor(u_cb, device=device, dtype=xp.float32)
     n_cb = max(8, min(2048, math.isqrt(min(n, 1_500_000))))
     n_cb = min(n_cb, max(4, len(pts_cb) // 2))
     cb_centroids, _, _ = density_tempered_seeding(
@@ -56,7 +56,7 @@ def _choose_atlas_weighted(x, size, device, seed, metric="euclidean"):
     del pts_cb, u_cb
 
     cb_norm = cb_centroids.square().sum(dim=1)
-    mean_t = torch.as_tensor(x_mean, device=device, dtype=torch.float64) if x_mean is not None else None
+    mean_t = xp.as_tensor(x_mean, device=device, dtype=xp.float64) if x_mean is not None else None
     chunk = max(1024, min(262_144, (1 << 26) // max(d, n_cb, 1)))
 
     # 2. Pass 1 over ALL N rows: exact global cell counts + exact NaN/Inf validation
@@ -65,12 +65,12 @@ def _choose_atlas_weighted(x, size, device, seed, metric="euclidean"):
     cell_chunks: list[np.ndarray] | None = [] if n <= 20_000_000 else None
     track_stats = metric == "euclidean"
     wf_n = 0
-    wf_mean = torch.zeros(d, device=device, dtype=torch.float64) if track_stats else None
-    wf_m2 = torch.zeros((), device=device, dtype=torch.float64) if track_stats else None
+    wf_mean = xp.zeros(d, device=device, dtype=xp.float64) if track_stats else None
+    wf_m2 = xp.zeros((), device=device, dtype=xp.float64) if track_stats else None
     for a in range(0, n, chunk):
         b = min(a + chunk, n)
         part = x_src[a:b].toarray() if is_sp else np.ascontiguousarray(x_src[a:b])
-        raw_t = torch.as_tensor(part, device=device)
+        raw_t = xp.as_tensor(part, device=device)
         q = normalize_chunk_torch(raw_t, metric, mean_t, x_scale)
         if track_stats:
             wf_sub = max(256, (1 << 23) // max(d, 1))
@@ -90,7 +90,7 @@ def _choose_atlas_weighted(x, size, device, seed, metric="euclidean"):
                     wf_mean = wf_mean + delta * (float(nb) / float(tot_n))
                     wf_m2 = wf_m2 + blk_m2 + delta.square().sum() * (float(wf_n) * float(nb) / float(tot_n))
                     wf_n = tot_n
-        c_ids = torch.addmm(cb_norm, q, cb_centroids.T, alpha=-2.0).argmin(dim=1).cpu().numpy()
+        c_ids = xp.addmm(cb_norm, q, cb_centroids.T, alpha=-2.0).argmin(dim=1).cpu().numpy()
         counts += np.bincount(c_ids, minlength=len(cb_centroids))
         if cell_chunks is not None:
             cell_chunks.append(c_ids.astype(np.int16, copy=False))
@@ -119,8 +119,8 @@ def _choose_atlas_weighted(x, size, device, seed, metric="euclidean"):
         for a in range(0, n, chunk):
             b = min(a + chunk, n)
             part = x_src[a:b].toarray() if is_sp else np.ascontiguousarray(x_src[a:b])
-            q = normalize_chunk_torch(torch.as_tensor(part, device=device), metric, mean_t, x_scale)
-            c_ids = torch.addmm(cb_norm, q, cb_centroids.T, alpha=-2.0).argmin(dim=1).cpu().numpy()
+            q = normalize_chunk_torch(xp.as_tensor(part, device=device), metric, mean_t, x_scale)
+            c_ids = xp.addmm(cb_norm, q, cb_centroids.T, alpha=-2.0).argmin(dim=1).cpu().numpy()
             t_blk = rng.standard_exponential(b - a) * sqrt_counts[c_ids]
             id_blk = np.arange(a, b, dtype=np.int64)
             c_blk = c_ids.astype(np.int64, copy=False)
@@ -152,17 +152,18 @@ def _choose_atlas_weighted(x, size, device, seed, metric="euclidean"):
     return sample, pick.astype(np.int64, copy=False), w_tilde, full_mean, full_scale
 
 
-@torch.no_grad()
+@xp.no_grad()
 def project_atlas(model, x, *, n_newton=10, compute_ift=False, diagnostics=True,
                   chunk_size=262144):
     """The same frozen-neighbor placement for the training stream and new rows."""
+    from scipy import sparse
     dev = get_device(model.device_str)
     state = model._get_dev_state(dev)
     d = state["X_ref"].shape[1]
     if x.ndim != 2 or x.shape[1] != d:
         raise ValueError(f"Expected 2D input with {d} features, got {x.shape}")
     metric = getattr(model, "metric", "euclidean")
-    mean = torch.as_tensor(model._x_mean, device=dev, dtype=torch.float64) if model._x_mean is not None else None
+    mean = xp.as_tensor(model._x_mean, device=dev, dtype=xp.float64) if model._x_mean is not None else None
     k = model._k_eff
     index = state.get("atlas_index")
     if index is None:
@@ -185,7 +186,7 @@ def project_atlas(model, x, *, n_newton=10, compute_ift=False, diagnostics=True,
     for start in range(0, n_rows, chunk):
         part_raw = x_src[start:start + chunk]
         part = np.ascontiguousarray(part_raw.toarray() if is_sp else part_raw)
-        q = normalize_chunk_torch(torch.as_tensor(part, device=dev), metric, mean, model._x_scale)
+        q = normalize_chunk_torch(xp.as_tensor(part, device=dev), metric, mean, model._x_scale)
         ids, dist = index(q)
         for i in range(0, len(q), inner):
             local = slice(i, i + inner)
@@ -197,7 +198,7 @@ def project_atlas(model, x, *, n_newton=10, compute_ift=False, diagnostics=True,
     return result
 
 
-@torch.no_grad()
+@xp.no_grad()
 def fit_meridian_megascale(model, X_np, atlas_size: int = 200_000,
                           n_polish_epochs: int | None = None, chunk_size: int = 262144,
                           verbose: bool = False):
@@ -236,7 +237,7 @@ def fit_meridian_megascale(model, X_np, atlas_size: int = 200_000,
         )
         # Synchronize the frozen atlas coordinates with the post-refinement local
         # chart frame so transform() queries inherit refined fine-scale geometry.
-        atlas._Y_ref = torch.from_numpy(y[atlas_idx].copy())
+        atlas._Y_ref = xp.from_numpy(y[atlas_idx].copy())
         atlas._dev_cache = None
     times.append(time.perf_counter())
     if verbose:

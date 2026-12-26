@@ -1,0 +1,2 @@
+include packaging/build_cuda.py
+include tests/conftest.py

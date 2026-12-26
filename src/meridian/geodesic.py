@@ -30,42 +30,14 @@ from __future__ import annotations
 
 import math
 import numpy as np
-import torch
-from scipy.sparse import csr_matrix, eye
-from scipy.sparse.csgraph import connected_components, shortest_path
+from . import _arrays as xp
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from scipy.sparse import csr_matrix
 
 MIN_MUTUAL = 2
 _CPU_BATCH_BUDGET_BYTES = 128 * 1024 * 1024
-
-try:
-    from numba import njit as _njit
-
-    @_njit(cache=True)
-    def _uf_roots(n: int, u: np.ndarray, v: np.ndarray) -> np.ndarray:
-        """Path-halving union-find with min-index roots (matches SciPy CC order)."""
-        p = np.arange(n, dtype=np.int64)
-        for i in range(u.shape[0]):
-            a = u[i]
-            b = v[i]
-            while p[a] != a:
-                p[a] = p[p[a]]
-                a = p[a]
-            while p[b] != b:
-                p[b] = p[p[b]]
-                b = p[b]
-            if a != b:
-                if a < b:
-                    p[b] = a
-                else:
-                    p[a] = b
-        for i in range(n):
-            r = i
-            while p[r] != r:
-                r = p[r]
-            p[i] = r
-        return p
-except Exception:
-    _uf_roots = None
 
 
 def _cov_chunk_rows(budget_bytes: int, k_patches: int, mat_cov_bytes: int) -> int:
@@ -73,13 +45,13 @@ def _cov_chunk_rows(budget_bytes: int, k_patches: int, mat_cov_bytes: int) -> in
     return max(1, (budget_bytes - k_patches * mat_cov_bytes) // max(mat_cov_bytes, 1))
 
 
-def _batch_budget_bytes(dev: torch.device, override: int | None = None) -> int:
+def _batch_budget_bytes(dev: xp.device, override: int | None = None) -> int:
     """Memory budget for batched float64 eigendecompositions (free VRAM // 8 on CUDA)."""
     if override is not None:
         return max(0, int(override))
     if dev.type == "cuda":
         try:
-            free_b, _ = torch.cuda.mem_get_info(dev)
+            free_b, _ = xp.cuda.mem_get_info(dev)
             return max(0, min(int(free_b) // 8, 64 * 1024 * 1024))
         except Exception:
             return _CPU_BATCH_BUDGET_BYTES
@@ -93,109 +65,89 @@ def _pairdist(X: np.ndarray) -> np.ndarray:
     return np.sqrt(d2)
 
 
-def _pairdist_t(X: torch.Tensor) -> torch.Tensor:
+def _pairdist_t(X: xp.Tensor) -> xp.Tensor:
     s = (X * X).sum(1)
     d2 = (s.unsqueeze(1) + s.unsqueeze(0) - 2.0 * (X @ X.T)).clamp_min_(0.0)
     d2.fill_diagonal_(0.0)
-    return torch.sqrt(d2)
+    return xp.sqrt(d2)
 
 
-def _classical_mds2(G: np.ndarray, m: np.ndarray, dev: torch.device | None = None) -> np.ndarray:
+def _classical_mds2(G: np.ndarray, m: np.ndarray, dev: xp.device | None = None) -> np.ndarray:
     w = m / max(m.sum(), 1e-12)
-    if dev is not None and dev.type == "cuda":
-        G_t = torch.as_tensor(G, device=dev, dtype=torch.float64)
-        w_t = torch.as_tensor(w, device=dev, dtype=torch.float64)
-        D2 = G_t * G_t
-        row = D2 @ w_t
-        B = -0.5 * (D2 - row.unsqueeze(1) - row.unsqueeze(0) + (w_t @ row))
-        sw = torch.sqrt(w_t)
-        vals, vecs = torch.linalg.eigh((sw.unsqueeze(1) * B) * sw.unsqueeze(0))
-        top_v = vals[-2:].flip(0).clamp_min(0.0)
-        top_u = vecs[:, -2:].flip(1)
-        return ((top_u / sw.unsqueeze(1).clamp_min(1e-12)) * torch.sqrt(top_v).unsqueeze(0)).cpu().numpy()
-    from ._cpu import det_eigh, mm_bt
-    G_t = torch.as_tensor(G, dtype=torch.float64)
-    w_t = torch.as_tensor(w, dtype=torch.float64)
+    G_t = xp.as_tensor(G, device=dev, dtype=xp.float64)
+    w_t = xp.as_tensor(w, device=dev, dtype=xp.float64)
     D2 = G_t * G_t
-    row = mm_bt(D2, w_t.unsqueeze(0)).squeeze(1)
-    from ._cpu import det_sum
-    B = -0.5 * (D2 - row.unsqueeze(1) - row.unsqueeze(0) + det_sum(w_t * row))
-    sw = torch.sqrt(w_t)
-    vals, vecs = det_eigh((sw.unsqueeze(1) * B) * sw.unsqueeze(0))
+    # A CUDA fit may do a small solve in its own host array library.
+    if G_t.is_cuda or xp.native():
+        eigh = xp.linalg.eigh
+        row = D2 @ w_t
+        mean = w_t @ row
+    else:
+        from ._cpu import det_eigh as eigh, det_sum, mm_bt
+        row = mm_bt(D2, w_t.unsqueeze(0)).squeeze(1)
+        mean = det_sum(w_t * row)
+    B = -0.5 * (D2 - row.unsqueeze(1) - row.unsqueeze(0) + mean)
+    sw = xp.sqrt(w_t)
+    vals, vecs = eigh((sw.unsqueeze(1) * B) * sw.unsqueeze(0))
     top_v = vals[-2:].flip(0).clamp_min(0.0)
     top_u = vecs[:, -2:].flip(1)
-    return ((top_u / sw.unsqueeze(1).clamp_min(1e-12)) * torch.sqrt(top_v).unsqueeze(0)).numpy()
+    return ((top_u / sw.unsqueeze(1).clamp_min(1e-12)) * xp.sqrt(top_v).unsqueeze(0)).cpu().numpy()
 
 
-def _smacof(G: np.ndarray, W: np.ndarray, Z0: np.ndarray, steps: int = 80, dev: torch.device | None = None) -> np.ndarray:
-    if dev is not None and dev.type == "cuda":
-        G_t = torch.as_tensor(G, device=dev, dtype=torch.float64)
-        W_t = torch.as_tensor(W, device=dev, dtype=torch.float64)
-        Z = torch.as_tensor(Z0, device=dev, dtype=torch.float64).clone()
-        L = torch.diag(W_t.sum(1)) - W_t
-        vals, vecs = torch.linalg.eigh(L)
-        tol_v = float(vals.max().item()) * 1e-12
-        inv_v = torch.where(vals > tol_v, 1.0 / vals.clamp_min(1e-30), torch.zeros_like(vals))
-        L_pinv = (vecs * inv_v.unsqueeze(0)) @ vecs.T
-        WG = W_t * G_t
-        for st in range(steps):
-            D = _pairdist_t(Z)
-            B_off = torch.where(D > 1e-12, -WG / D.clamp_min(1e-30), torch.zeros_like(D))
-            B_off.fill_diagonal_(0.0)
-            B_off.diagonal().copy_(-B_off.sum(1))
-            Z_new = L_pinv @ (B_off @ Z)
-            Z_new -= Z_new.mean(dim=0, keepdim=True)
-            if (st + 1) % 10 == 0 and float(torch.linalg.norm(Z_new - Z).item()) <= 1e-6 * max(float(torch.linalg.norm(Z).item()), 1.0):
-                Z = Z_new
-                break
-            Z = Z_new
-        return Z.cpu().numpy()
-
-    from ._cpu import det_eigh, mm_bt
-    G_t = torch.as_tensor(G, dtype=torch.float64)
-    W_t = torch.as_tensor(W, dtype=torch.float64)
-    Z = torch.as_tensor(Z0, dtype=torch.float64).clone()
-    L = torch.diag(W_t.sum(1)) - W_t
-    vals, vecs = det_eigh(L)
+def _smacof(G: np.ndarray, W: np.ndarray, Z0: np.ndarray, steps: int = 80, dev: xp.device | None = None) -> np.ndarray:
+    G_t = xp.as_tensor(G, device=dev, dtype=xp.float64)
+    W_t = xp.as_tensor(W, device=dev, dtype=xp.float64)
+    Z = xp.as_tensor(Z0, device=dev, dtype=xp.float64).clone()
+    L = xp.diag(W_t.sum(1)) - W_t
+    host_tensor = not G_t.is_cuda and not xp.native()
+    if host_tensor:
+        from ._cpu import det_eigh as eigh, mm_bt
+    else:
+        eigh = xp.linalg.eigh
+    vals, vecs = eigh(L)
     tol_v = float(vals.max().item()) * 1e-12
-    inv_v = torch.where(vals > tol_v, 1.0 / vals.clamp_min(1e-30), torch.zeros_like(vals))
-    L_pinv = mm_bt(vecs * inv_v.unsqueeze(0), vecs)
+    inv_v = xp.where(vals > tol_v, 1.0 / vals.clamp_min(1e-30), xp.zeros_like(vals))
+    scaled = vecs * inv_v.unsqueeze(0)
+    L_pinv = mm_bt(scaled, vecs) if host_tensor else scaled @ vecs.T
     WG = W_t * G_t
     for st in range(steps):
-        D = torch.cdist(Z, Z, compute_mode="donot_use_mm_for_euclid_dist")
-        B_off = torch.where(D > 1e-12, -WG / D.clamp_min(1e-30), torch.zeros_like(D))
+        D = _pairdist_t(Z) if Z.is_cuda else xp.cdist(Z, Z, compute_mode="donot_use_mm_for_euclid_dist")
+        B_off = xp.where(D > 1e-12, -WG / D.clamp_min(1e-30), xp.zeros_like(D))
         B_off.fill_diagonal_(0.0)
         B_off.diagonal().copy_(-B_off.sum(1))
-        bz = mm_bt(B_off, Z.T.contiguous())
-        Z_new = mm_bt(L_pinv, bz.T.contiguous())
+        if host_tensor:
+            bz = mm_bt(B_off, Z.T.contiguous())
+            Z_new = mm_bt(L_pinv, bz.T.contiguous())
+        else:
+            Z_new = L_pinv @ (B_off @ Z)
         Z_new -= Z_new.mean(dim=0, keepdim=True)
-        if (st + 1) % 10 == 0 and float(torch.linalg.norm(Z_new - Z).item()) <= 1e-6 * max(float(torch.linalg.norm(Z).item()), 1.0):
+        if (st + 1) % 10 == 0 and float(xp.linalg.norm(Z_new - Z).item()) <= 1e-6 * max(float(xp.linalg.norm(Z).item()), 1.0):
             Z = Z_new
             break
         Z = Z_new
-    return Z.numpy()
+    return Z.cpu().numpy()
 
 
-def _mutual_edges(nb: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
+def _mutual_edges(nb: xp.Tensor) -> tuple[np.ndarray, np.ndarray]:
     """Return undirected mutual k-NN edge endpoints (u < v, no self-loops)."""
     N, k = nb.shape
     dev = nb.device
-    src = torch.arange(N, device=dev, dtype=torch.long).unsqueeze(1).expand(N, k).reshape(-1)
+    src = xp.arange(N, device=dev, dtype=xp.long).unsqueeze(1).expand(N, k).reshape(-1)
     dst = nb.reshape(-1).long()
-    lo = torch.minimum(src, dst)
-    hi = torch.maximum(src, dst)
+    lo = xp.minimum(src, dst)
+    hi = xp.maximum(src, dst)
     ok = lo != hi
     lo = lo[ok]
     hi = hi[ok]
     keys = lo * N + hi
-    order = torch.argsort(keys)
+    order = xp.argsort(keys)
     ks = keys[order]
     same = ks[1:] == ks[:-1]
     idx = order[:-1][same]
     return lo[idx].cpu().numpy(), hi[idx].cpu().numpy()
 
 
-def _two_largest(A: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _two_largest(A: xp.Tensor) -> tuple[xp.Tensor, xp.Tensor]:
     """The two largest eigenvalues of every positive semidefinite matrix of a batch, ascending, as shares of its trace, and the traces.
 
     Large ones by Rayleigh-Ritz on a block Krylov space, which is doubled until they no longer change. It starts from two random
@@ -205,52 +157,70 @@ def _two_largest(A: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     trace = A.diagonal(dim1=1, dim2=2).sum(1)
     A = A / trace.clamp_min(1e-300)[:, None, None]
     if B * n**3 < 3e7:                                                                   # then all eigenvalues take less time, on the host
-        if A.device.type == "cpu":
+        if A.device.type == "cpu" and not xp.native():
             from ._cpu import det_eigvalsh_batch
             return det_eigvalsh_batch(A)[:, -2:].clamp_min(0.0), trace
-        return torch.linalg.eigvalsh(A.cpu())[:, -2:].clamp_min(0.0).to(A.device), trace
+        return xp.linalg.eigvalsh(A.cpu())[:, -2:].clamp_min(0.0).to(A.device), trace
+
+    tolerance = 1e-12
 
     def unit(v):
         norm = v.norm(dim=1, keepdim=True)
-        return torch.where(norm > 1e-12, v / norm.clamp_min(1e-300), 0.0)
-    w = torch.randn((n, 2), generator=torch.Generator().manual_seed(0), dtype=A.dtype).to(A.device).expand(B, n, 2)
+        return xp.where(norm > tolerance, v / norm.clamp_min(1e-300), 0.0)
+
+    seed = xp.randn((n, 2), generator=xp.Generator().manual_seed(0), dtype=A.dtype).to(A.device)
+    w = seed.expand(B, n, 2)
     V, AV = w[:, :, :0], w[:, :, :0]
     top, check, full = None, 8, (n + 1) // 2
-    for step in range(1, full + 1):
-        for _ in range(2):                                                               # once more, for what rounding leaves
-            w = w - V @ (V.transpose(1, 2) @ w)
-        a, b = unit(w[:, :, :1]), w[:, :, 1:]
-        for _ in range(2):
-            b = b - a * (a * b).sum(1, keepdim=True)
-        q = torch.cat([a, unit(b)], 2)
-        w = A @ q
-        V, AV = torch.cat([V, q], 2), torch.cat([AV, w], 2)
-        if step == check or step == full:
-            last, check = top, 2 * check
-            H = (V.transpose(1, 2) @ AV).cpu()                                           # small: a GPU takes longer to start on them
-            if A.device.type == "cpu":
-                from ._cpu import det_eigvalsh_batch
-                top = det_eigvalsh_batch(0.5 * (H + H.transpose(1, 2)))[:, -2:].clamp_min(0.0)
-            else:
-                top = torch.linalg.eigvalsh(0.5 * (H + H.transpose(1, 2)))[:, -2:].clamp_min(0.0)
-            if last is not None and float((top - last).abs().max()) < 1e-12:
-                break
+    # One norm partial and two shared vector pairs per matrix. Above
+    # that capacity, use the same recurrence in separate operations.
+    block = False
+    if xp.native() and A.is_cuda and A.dtype == xp.float64:
+        from ._native.krylov import advance, NORM_CHUNK
+        block = n <= NORM_CHUNK
+        if block:
+            A = A.transpose(1, 2).contiguous()
+    step = 0
+    while step < full:
+        end = min(check, full)
+        if block:
+            V, AV = advance(A, seed, V, AV, 2 * end, tolerance)
+        else:
+            for _ in range(step, end):
+                for _ in range(2):                                                               # once more, for what rounding leaves
+                    w = w - V @ (V.transpose(1, 2) @ w)
+                a, b = unit(w[:, :, :1]), w[:, :, 1:]
+                for _ in range(2):
+                    b = b - a * (a * b).sum(1, keepdim=True)
+                q = xp.cat([a, unit(b)], 2)
+                w = A @ q
+                V, AV = xp.cat([V, q], 2), xp.cat([AV, w], 2)
+        step = end
+        last, check = top, 2 * check
+        H = (V.transpose(1, 2) @ AV).cpu()
+        if A.device.type == "cpu" and not xp.native():
+            from ._cpu import det_eigvalsh_batch
+            top = det_eigvalsh_batch(0.5 * (H + H.transpose(1, 2)))[:, -2:].clamp_min(0.0)
+        else:
+            top = xp.linalg.eigvalsh(0.5 * (H + H.transpose(1, 2)))[:, -2:].clamp_min(0.0)
+        if last is not None and float((top - last).abs().max()) < tolerance:
+            break
     return top.to(A.device), trace
 
 
-def _outside_plane(A: torch.Tensor) -> np.ndarray:
+def _outside_plane(A: xp.Tensor) -> np.ndarray:
     """For a batch of scatter matrices, the root of the share of the trace that the two largest eigenvalues leave over."""
     if A.shape[1] <= 2:
         return np.zeros(len(A))
     top, trace = _two_largest(A)
-    return torch.where(trace > 1e-12, (1.0 - top.sum(1)).clamp_min(0.0).sqrt(), 0.0).cpu().numpy()
+    return xp.where(trace > 1e-12, (1.0 - top.sum(1)).clamp_min(0.0).sqrt(), 0.0).cpu().numpy()
 
 
 def _batched_patch_thickness(
-    X: torch.Tensor,
-    vp_idx_t: torch.Tensor,
-    asg_t: torch.Tensor,
-    mu_unw: torch.Tensor,
+    X: xp.Tensor,
+    vp_idx_t: xp.Tensor,
+    asg_t: xp.Tensor,
+    mu_unw: xp.Tensor,
     cnt_sub: np.ndarray,
     active_pu: np.ndarray,
     M: int,
@@ -294,12 +264,12 @@ def _batched_patch_thickness(
         cc = cc[ord_c]
         lut = np.full(M, -1, dtype=np.int64)
         lut[p_cov_s] = np.arange(len(p_cov_s), dtype=np.int64)
-        lid = torch.as_tensor(lut, device=dev, dtype=torch.long)[asg_t]
+        lid = xp.as_tensor(lut, device=dev, dtype=xp.long)[asg_t]
         mk = lid >= 0
         if bool(mk.any().item()):
             idx_s = vp_idx_t[mk]
             lid_s = lid[mk]
-            so = torch.argsort(lid_s, stable=True)
+            so = xp.argsort(lid_s, stable=True)
             idx_s = idx_s[so]
             off_c = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(cc)])
             nc = len(p_cov_s)
@@ -310,19 +280,19 @@ def _batched_patch_thickness(
                     # Single patch exceeding bmm buffer: honor strict _cov_chunk_rows budget via streaming 3D index_add_
                     pu_i = int(p_cov_s[i])
                     p0, p1 = int(off_c[i]), int(off_c[i + 1])
-                    cov_1 = torch.zeros((1, D_x, D_x), device=dev, dtype=torch.float64)
+                    cov_1 = xp.zeros((1, D_x, D_x), device=dev, dtype=xp.float64)
                     mu_i = mu_unw[pu_i].unsqueeze(0)
                     room = budget_bytes - mat_cov_bytes
                     slots = max(1, room // (2 * mat_cov_bytes))
                     chunk = max(1, (room - slots * mat_cov_bytes) // (slots * D_x * 8))
-                    tag = torch.zeros(slots, device=dev, dtype=torch.long)
+                    tag = xp.zeros(slots, device=dev, dtype=xp.long)
                     for s0 in range(p0, p1, slots * chunk):
                         s1 = min(p1, s0 + slots * chunk)
-                        xc = X.index_select(0, idx_s[s0:s1]).to(torch.float64).sub_(mu_i)
+                        xc = X.index_select(0, idx_s[s0:s1]).to(xp.float64).sub_(mu_i)
                         whole = (s1 - s0) // chunk
                         if whole:
                             panel = xc[:whole * chunk].view(whole, chunk, D_x)
-                            cov_1.index_add_(0, tag[:whole], torch.bmm(panel.transpose(1, 2), panel))
+                            cov_1.index_add_(0, tag[:whole], xp.bmm(panel.transpose(1, 2), panel))
                         if whole * chunk < s1 - s0:
                             tail = xc[whole * chunk:]
                             cov_1[0].addmm_(tail.T, tail)
@@ -341,15 +311,15 @@ def _batched_patch_thickness(
                 p0, p1 = int(off_c[i]), int(off_c[j])
                 sub_p = p_cov_s[i:j]
                 sub_c = cc[i:j]
-                sub_c_t = torch.as_tensor(sub_c, device=dev, dtype=torch.long)
-                b_t = torch.repeat_interleave(torch.arange(B, device=dev, dtype=torch.long), sub_c_t)
-                r_t = torch.arange(p1 - p0, device=dev, dtype=torch.long) - torch.repeat_interleave(
-                    torch.as_tensor(off_c[i:j] - p0, device=dev, dtype=torch.long), sub_c_t
+                sub_c_t = xp.as_tensor(sub_c, device=dev, dtype=xp.long)
+                b_t = xp.repeat_interleave(xp.arange(B, device=dev, dtype=xp.long), sub_c_t)
+                r_t = xp.arange(p1 - p0, device=dev, dtype=xp.long) - xp.repeat_interleave(
+                    xp.as_tensor(off_c[i:j] - p0, device=dev, dtype=xp.long), sub_c_t
                 )
-                sub_p_t = torch.as_tensor(sub_p, device=dev, dtype=torch.long)
-                P = torch.zeros((B, max_n, D_x), device=dev, dtype=torch.float64)
-                P[b_t, r_t] = X.index_select(0, idx_s[p0:p1]).to(torch.float64) - mu_unw.index_select(0, sub_p_t).index_select(0, b_t)
-                local_thick[sub_p] = _outside_plane(torch.bmm(P.transpose(1, 2), P))
+                sub_p_t = xp.as_tensor(sub_p, device=dev, dtype=xp.long)
+                P = xp.zeros((B, max_n, D_x), device=dev, dtype=xp.float64)
+                P[b_t, r_t] = X.index_select(0, idx_s[p0:p1]).to(xp.float64) - mu_unw.index_select(0, sub_p_t).index_select(0, b_t)
+                local_thick[sub_p] = _outside_plane(xp.bmm(P.transpose(1, 2), P))
                 i = j
 
     # 2. Gram side (n_p < D_x): sort by ascending n_p, zero-pad within size buckets (zero rows preserve non-zero spectrum)
@@ -361,13 +331,13 @@ def _batched_patch_thickness(
         # Build single device-side CSR over points belonging to p_gram
         lut = np.full(M, -1, dtype=np.int64)
         lut[p_gram] = np.arange(len(p_gram), dtype=np.int64)
-        lut_t = torch.as_tensor(lut, device=dev, dtype=torch.long)
+        lut_t = xp.as_tensor(lut, device=dev, dtype=xp.long)
         gid = lut_t[asg_t]
         mk = gid >= 0
         if bool(mk.any().item()):
             idx_g = vp_idx_t[mk]
             gid_g = gid[mk]
-            sort_o = torch.argsort(gid_g, stable=True)
+            sort_o = xp.argsort(gid_g, stable=True)
             idx_g = idx_g[sort_o]
             off_g = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(cg)])
             i = 0
@@ -393,18 +363,18 @@ def _batched_patch_thickness(
                 b_ids = np.repeat(np.arange(B, dtype=np.int64), sub_c)
                 r_ids = np.arange(p1 - p0, dtype=np.int64) - np.repeat(off_g[i:j] - p0, sub_c)
                 p_rep = np.repeat(sub_p, sub_c)
-                b_t = torch.as_tensor(b_ids, device=dev, dtype=torch.long)
-                r_t = torch.as_tensor(r_ids, device=dev, dtype=torch.long)
-                pr_t = torch.as_tensor(p_rep, device=dev, dtype=torch.long)
-                P = torch.zeros((B, max_n, D_x), device=dev, dtype=torch.float64)
-                P[b_t, r_t] = X.index_select(0, pt_idx).to(torch.float64) - mu_unw.index_select(0, pr_t)
-                local_thick[sub_p] = _outside_plane(torch.bmm(P, P.transpose(1, 2)))
+                b_t = xp.as_tensor(b_ids, device=dev, dtype=xp.long)
+                r_t = xp.as_tensor(r_ids, device=dev, dtype=xp.long)
+                pr_t = xp.as_tensor(p_rep, device=dev, dtype=xp.long)
+                P = xp.zeros((B, max_n, D_x), device=dev, dtype=xp.float64)
+                P[b_t, r_t] = X.index_select(0, pt_idx).to(xp.float64) - mu_unw.index_select(0, pr_t)
+                local_thick[sub_p] = _outside_plane(xp.bmm(P, P.transpose(1, 2)))
                 i = j
 
     return local_thick
 
 
-def _batched_centroid_thickness(C_t: torch.Tensor, ii: np.ndarray, sub: csr_matrix, budget_bytes: int) -> float:
+def _batched_centroid_thickness(C_t: xp.Tensor, ii: np.ndarray, sub: csr_matrix, budget_bytes: int) -> float:
     """Compute median centroid-neighborhood thickness e_thick_c via smaller-side Gram/cov."""
     indptr = sub.indptr
     indices = sub.indices
@@ -437,33 +407,33 @@ def _batched_centroid_thickness(C_t: torch.Tensor, ii: np.ndarray, sub: csr_matr
         r_list.append(np.arange(d_u, dtype=np.int64))
         nb_list.append(ii[indices[s0:s1]])
         ctr_list.append(np.full(d_u, int(ii[u]), dtype=np.int64))
-    b_t = torch.as_tensor(np.concatenate(b_list), device=dev, dtype=torch.long)
-    r_t = torch.as_tensor(np.concatenate(r_list), device=dev, dtype=torch.long)
-    nb_t = torch.as_tensor(np.concatenate(nb_list), device=dev, dtype=torch.long)
-    ctr_t = torch.as_tensor(np.concatenate(ctr_list), device=dev, dtype=torch.long)
+    b_t = xp.as_tensor(np.concatenate(b_list), device=dev, dtype=xp.long)
+    r_t = xp.as_tensor(np.concatenate(r_list), device=dev, dtype=xp.long)
+    nb_t = xp.as_tensor(np.concatenate(nb_list), device=dev, dtype=xp.long)
+    ctr_t = xp.as_tensor(np.concatenate(ctr_list), device=dev, dtype=xp.long)
     step_b = max(1, budget_bytes // max(per_item_bytes, 1))
     vals = np.empty(B, dtype=np.float64)
     for b0 in range(0, B, step_b):
         b1 = min(B, b0 + step_b)
         mk = (b_t >= b0) & (b_t < b1)
-        P = torch.zeros((b1 - b0, max_d, D_x), device=dev, dtype=torch.float64)
+        P = xp.zeros((b1 - b0, max_d, D_x), device=dev, dtype=xp.float64)
         P[b_t[mk] - b0, r_t[mk]] = C_t.index_select(0, nb_t[mk]) - C_t.index_select(0, ctr_t[mk])
         if max_d <= D_x:
-            M_sym = torch.bmm(P, P.transpose(1, 2))
+            M_sym = xp.bmm(P, P.transpose(1, 2))
         else:
-            M_sym = torch.bmm(P.transpose(1, 2), P)
+            M_sym = xp.bmm(P.transpose(1, 2), P)
         vals[b0:b1] = _outside_plane(M_sym)
     return float(np.median(vals))
 
 
-def _apsp_gpu(sub: csr_matrix, dev: torch.device) -> np.ndarray:
+def _apsp_gpu(sub: csr_matrix, dev: xp.device) -> np.ndarray:
     """Exact float64 all-pairs shortest paths via edge-batched GPU Bellman-Ford (bit-identical to Dijkstra)."""
     n = int(sub.shape[0])
     coo = sub.tocoo()
-    u = torch.as_tensor(coo.row, device=dev, dtype=torch.long)
-    v = torch.as_tensor(coo.col, device=dev, dtype=torch.long)
-    w = torch.as_tensor(coo.data, device=dev, dtype=torch.float64)
-    D = torch.full((n, n), float("inf"), device=dev, dtype=torch.float64)
+    u = xp.as_tensor(coo.row, device=dev, dtype=xp.long)
+    v = xp.as_tensor(coo.col, device=dev, dtype=xp.long)
+    w = xp.as_tensor(coo.data, device=dev, dtype=xp.float64)
+    D = xp.full((n, n), float("inf"), device=dev, dtype=xp.float64)
     D.fill_diagonal_(0.0)
     if len(u) == 0:
         return D.cpu().numpy()
@@ -477,17 +447,18 @@ def _apsp_gpu(sub: csr_matrix, dev: torch.device) -> np.ndarray:
             cand = ds.index_select(1, u) + w
             prev = ds.clone()
             ds.scatter_reduce_(1, vi, cand, reduce="amin", include_self=True)
-            if torch.equal(ds, prev):
+            if xp.equal(ds, prev):
                 break
     return D.cpu().numpy()
 
 
-def _centroid_1d_deficit(mu_c_np: np.ndarray, sub: csr_matrix, mu_c_t: torch.Tensor | None = None) -> float:
+def _centroid_1d_deficit(mu_c_np: np.ndarray, sub: csr_matrix, mu_c_t: xp.Tensor | None = None) -> float:
     """Dimensionless squared Shannon binary-entropy deficit e_1d = (1 - H_2(p))^2 on 2-hop centroid neighborhoods.
 
     Symmetric with e_thick = sigma_{>2} / sigma_all: 0 on an isotropic 2-D tangent plane,
     1 on a 1-D curve or degenerate/collinear component (replaces hard degree vetoes).
     """
+    from scipy.sparse import csr_matrix, eye
     n_c = len(mu_c_np)
     if n_c < 4 or mu_c_np.ndim < 2 or int(mu_c_np.shape[1]) < 2:
         return 1.0
@@ -509,16 +480,16 @@ def _centroid_1d_deficit(mu_c_np: np.ndarray, sub: csr_matrix, mu_c_t: torch.Ten
         b_list = np.repeat(np.arange(B, dtype=np.int64), deg2[ok_u])
         r_list = np.concatenate([np.arange(int(deg2[u]), dtype=np.int64) for u in ok_u])
         idx_list = np.concatenate([indices2[int(indptr2[u]):int(indptr2[u + 1])] for u in ok_u])
-        b_t = torch.as_tensor(b_list, device=dev, dtype=torch.long)
-        r_t = torch.as_tensor(r_list, device=dev, dtype=torch.long)
-        i_t = torch.as_tensor(idx_list, device=dev, dtype=torch.long)
-        P = torch.zeros((B, max_d, D_x), device=dev, dtype=torch.float64)
-        P[b_t, r_t] = mu_c_t.index_select(0, i_t).to(torch.float64)
-        cnt_t = torch.as_tensor(deg2[ok_u], device=dev, dtype=torch.float64).view(B, 1, 1)
+        b_t = xp.as_tensor(b_list, device=dev, dtype=xp.long)
+        r_t = xp.as_tensor(r_list, device=dev, dtype=xp.long)
+        i_t = xp.as_tensor(idx_list, device=dev, dtype=xp.long)
+        P = xp.zeros((B, max_d, D_x), device=dev, dtype=xp.float64)
+        P[b_t, r_t] = mu_c_t.index_select(0, i_t).to(xp.float64)
+        cnt_t = xp.as_tensor(deg2[ok_u], device=dev, dtype=xp.float64).view(B, 1, 1)
         mean_t = P.sum(dim=1, keepdim=True) / cnt_t
-        mask_t = (torch.arange(max_d, device=dev).unsqueeze(0) < torch.as_tensor(deg2[ok_u], device=dev).unsqueeze(1)).unsqueeze(2)
-        P = torch.where(mask_t, P - mean_t, torch.zeros_like(P))
-        M_sym = torch.bmm(P, P.transpose(1, 2)) if max_d <= D_x else torch.bmm(P.transpose(1, 2), P)
+        mask_t = (xp.arange(max_d, device=dev).unsqueeze(0) < xp.as_tensor(deg2[ok_u], device=dev).unsqueeze(1)).unsqueeze(2)
+        P = xp.where(mask_t, P - mean_t, xp.zeros_like(P))
+        M_sym = xp.bmm(P, P.transpose(1, 2)) if max_d <= D_x else xp.bmm(P.transpose(1, 2), P)
         top, trace = (t.cpu().numpy() for t in _two_largest(M_sym))
         valid = top[:, 1] * trace > 1e-12
         if not valid.any():
@@ -543,67 +514,73 @@ def _centroid_1d_deficit(mu_c_np: np.ndarray, sub: csr_matrix, mu_c_t: torch.Ten
     return (1.0 - h) ** 2
 
 
-@torch.no_grad()
-def _device_components(nb: torch.Tensor, patch: torch.Tensor, min_size: int, budget: int = 1 << 24) -> tuple[np.ndarray, int, csr_matrix] | None:
+@xp.no_grad()
+def _device_components(nb: xp.Tensor, patch: xp.Tensor, min_size: int, budget: int = 1 << 24) -> tuple[np.ndarray, int, csr_matrix] | None:
     """Connected components of the mutual k-NN graph inside every patch, and the mutual edges between them.
 
     Returns (component of every point or -1, number of components, upper-triangular edge counts), numbered by
     their smallest member, or None when no two components of at least min_size points are linked.
     """
+    from scipy.sparse import csr_matrix
     N = len(nb)
     dev = nb.device
-    step = max(1, budget // nb.shape[1] ** 2)                                   # rows at once: the lists of all their neighbours are compared
-    ends = []
-    for a in range(0, N, step):
-        j = nb[a:a + step].long()
-        i = torch.arange(a, a + len(j), device=dev)[:, None].expand_as(j)
-        up = j > i
-        i, j = i[up], j[up]
-        both = (nb[j] == i[:, None]).any(1)
-        ends.append(torch.stack([i[both], j[both]]).to(torch.int32))
-    u, v = torch.cat(ends, 1).long()
-    del ends
-    inside = patch[u] == patch[v]
-    root = torch.arange(N, device=dev)
-    p, q = u[inside], v[inside]
-    while True:                                                                 # hook the larger root under the smaller, then compress all paths
-        a, b = root[p], root[q]
-        open_ = a != b
-        if not bool(open_.any()):
-            break
-        root.scatter_reduce_(0, torch.maximum(a, b)[open_], torch.minimum(a, b)[open_], "amin")
-        while True:
-            hop = root[root]
-            if torch.equal(hop, root):
+    if (nb.is_cuda and nb.dtype == xp.int32 and nb.stride(1) == 1 and patch.dtype == xp.int64
+            and patch.is_contiguous() and 0 < N < 1 << 31 and nb.shape[1]):
+        from ._graph_cuda import _mutual_components
+        root, u, v = _mutual_components(nb, patch, budget)
+    else:
+        step = max(1, budget // nb.shape[1] ** 2)                                   # rows at once: the lists of all their neighbours are compared
+        ends = []
+        for a in range(0, N, step):
+            j = nb[a:a + step].long()
+            i = xp.arange(a, a + len(j), device=dev)[:, None].expand_as(j)
+            up = j > i
+            i, j = i[up], j[up]
+            both = (nb[j] == i[:, None]).any(1)
+            ends.append(xp.stack([i[both], j[both]]).to(xp.int32))
+        u, v = xp.cat(ends, 1).long()
+        del ends
+        inside = patch[u] == patch[v]
+        root = xp.arange(N, device=dev)
+        p, q = u[inside], v[inside]
+        while True:                                                                 # hook the larger root under the smaller, then compress all paths
+            a, b = root[p], root[q]
+            open_ = a != b
+            if not bool(open_.any()):
                 break
-            root = hop
-    keep = torch.bincount(root, minlength=N) >= min_size
+            root.scatter_reduce_(0, xp.maximum(a, b)[open_], xp.minimum(a, b)[open_], "amin")
+            while True:
+                hop = root[root]
+                if xp.equal(hop, root):
+                    break
+                root = hop
+    keep = xp.bincount(root, minlength=N) >= min_size
     M = int(keep.sum())
     if M == 0:
         return None
-    name = torch.full((N,), -1, device=dev, dtype=torch.long)
-    name[keep] = torch.arange(M, device=dev)
+    name = xp.full((N,), -1, device=dev, dtype=xp.long)
+    name[keep] = xp.arange(M, device=dev)
     comp = name[root]
     a, b = comp[u], comp[v]
     link = (a >= 0) & (b >= 0) & (a != b)
     if not bool(link.any()):
         return None
-    key, count = torch.unique(torch.minimum(a, b)[link] * M + torch.maximum(a, b)[link], return_counts=True)
+    key, count = xp.unique(xp.minimum(a, b)[link] * M + xp.maximum(a, b)[link], return_counts=True)
     key = key.cpu().numpy()
     return comp.cpu().numpy(), M, csr_matrix((count.double().cpu().numpy(), (key // M, key % M)), shape=(M, M))
 
 
 def compute_developable_macro_metric(
-    centroids: torch.Tensor,
-    assign: torch.Tensor,
-    knn_idx: torch.Tensor,
-    mass: torch.Tensor,
-    X: torch.Tensor | None = None,
-    mass_pt: torch.Tensor | None = None,
+    centroids: xp.Tensor,
+    assign: xp.Tensor,
+    knn_idx: xp.Tensor,
+    mass: xp.Tensor,
+    X: xp.Tensor | None = None,
+    mass_pt: xp.Tensor | None = None,
     _batch_budget: int | None = None,
     min_fragment: int = 4,
     on_device: bool = False,
-) -> tuple[torch.Tensor, float, dict]:
+) -> tuple[xp.Tensor, float, dict]:
     """Return (D_macro, alpha_geo, diag) for the macro-landmark graph.
 
     Within-patch components of fewer than min_fragment points are left out (at least 4, for the
@@ -617,9 +594,11 @@ def compute_developable_macro_metric(
     >= 6 patches, >= 4 points for rank-3 SVD) and continuous Euler-Betti + Shannon
     1-D deficit with zero degree vetoes or retry ladders.
     """
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components, shortest_path
     dev = centroids.device
     dtype = centroids.dtype
-    C0_t = centroids.detach().to(torch.float64)
+    C0_t = centroids.detach().to(xp.float64)
     M0 = int(C0_t.shape[0])
     m0 = np.maximum(mass.detach().cpu().double().numpy(), 1.0)
     if dev.type == "cuda":
@@ -630,7 +609,7 @@ def compute_developable_macro_metric(
         C0 = C0_t.numpy()
         D_amb0 = _pairdist(C0)
         def _ret_amb0(comps: list[dict] | None = None):
-            return torch.as_tensor(D_amb0, device=dev, dtype=dtype), 0.0, {"alpha_geo": 0.0, "components": comps or []}
+            return xp.as_tensor(D_amb0, device=dev, dtype=dtype), 0.0, {"alpha_geo": 0.0, "components": comps or []}
 
     if M0 < 6 or knn_idx is None or assign is None:
         return _ret_amb0()
@@ -653,6 +632,10 @@ def compute_developable_macro_metric(
         sv = mu_v[same_p]
         if len(su) == 0:
             return _ret_amb0()
+        if xp.native():
+            _uf_roots = None
+        else:
+            from ._components import _uf_roots
         if _uf_roots is not None:
             lab_pt = _uf_roots(N_pts, np.ascontiguousarray(su, dtype=np.int64), np.ascontiguousarray(sv, dtype=np.int64))
             nc_pt = N_pts
@@ -731,34 +714,34 @@ def compute_developable_macro_metric(
         return _ret_amb0()
 
     if did_split:
-        vp_idx_t = torch.as_tensor(np.flatnonzero(valid_pt), device=X.device, dtype=torch.long)
-        asg_t = torch.as_tensor(asg[valid_pt], device=X.device, dtype=torch.long)
+        vp_idx_t = xp.as_tensor(np.flatnonzero(valid_pt), device=X.device, dtype=xp.long)
+        asg_t = xp.as_tensor(asg[valid_pt], device=X.device, dtype=xp.long)
         D_x = int(X.shape[1])
         budget = _batch_budget_bytes(X.device, _batch_budget)
-        C_t = torch.zeros((M, D_x), device=X.device, dtype=torch.float64)
-        w_full = mass_pt.to(X.device, dtype=torch.float64) if mass_pt is not None else None
-        su_t = torch.zeros((M, D_x), device=X.device, dtype=torch.float64) if w_full is not None else None
+        C_t = xp.zeros((M, D_x), device=X.device, dtype=xp.float64)
+        w_full = mass_pt.to(X.device, dtype=xp.float64) if mass_pt is not None else None
+        su_t = xp.zeros((M, D_x), device=X.device, dtype=xp.float64) if w_full is not None else None
         step = max(1, (budget if budget > 0 else 4 * 1024 * 1024) // max(D_x * 16, 1))
         for s0 in range(0, int(vp_idx_t.numel()), step):
             idx_c = vp_idx_t[s0:s0 + step]
             asg_c = asg_t[s0:s0 + step]
-            xc = X.index_select(0, idx_c).to(torch.float64)
+            xc = X.index_select(0, idx_c).to(xp.float64)
             if w_full is not None:
                 su_t.index_add_(0, asg_c, xc)
                 C_t.index_add_(0, asg_c, xc * w_full.index_select(0, idx_c).unsqueeze(1))
             else:
                 C_t.index_add_(0, asg_c, xc)
-        m_t = torch.as_tensor(m, device=X.device, dtype=torch.float64).unsqueeze(1)
+        m_t = xp.as_tensor(m, device=X.device, dtype=xp.float64).unsqueeze(1)
         mu_t = (C_t / m_t).to(dev)
-        mu_unw = (su_t / torch.as_tensor(np.maximum(cnt_sub, 1.0), device=X.device, dtype=torch.float64).unsqueeze(1)) if su_t is not None else mu_t.to(X.device)
+        mu_unw = (su_t / xp.as_tensor(np.maximum(cnt_sub, 1.0), device=X.device, dtype=xp.float64).unsqueeze(1)) if su_t is not None else mu_t.to(X.device)
     else:
         mu_t = C0_t
         vp_idx_t = asg_t = mu_unw = None
 
     # Compute edge lengths strictly for kept edges (O(|E|), no M x M matrix until alpha > 0!)
-    u_t = torch.as_tensor(u_e, device=dev, dtype=torch.long)
-    v_t = torch.as_tensor(v_e, device=dev, dtype=torch.long)
-    w_e = torch.linalg.norm(mu_t.index_select(0, u_t) - mu_t.index_select(0, v_t), dim=1).cpu().numpy()
+    u_t = xp.as_tensor(u_e, device=dev, dtype=xp.long)
+    v_t = xp.as_tensor(v_e, device=dev, dtype=xp.long)
+    w_e = xp.linalg.norm(mu_t.index_select(0, u_t) - mu_t.index_select(0, v_t), dim=1).cpu().numpy()
     A = csr_matrix(
         (np.concatenate([w_e, w_e]), (np.concatenate([u_e, v_e]), np.concatenate([v_e, u_e]))),
         shape=(M, M),
@@ -794,7 +777,7 @@ def compute_developable_macro_metric(
         G_geo = _apsp_gpu(sub, dev) if (dev.type == "cuda" and 48 <= len(ii) <= 2048) else shortest_path(sub, directed=False)
         if not np.isfinite(G_geo).all():
             continue
-        ii_t = torch.as_tensor(ii, device=dev, dtype=torch.long)
+        ii_t = xp.as_tensor(ii, device=dev, dtype=xp.long)
         D_sub = _pairdist_t(mu_t.index_select(0, ii_t)).cpu().numpy() if dev.type == "cuda" else _pairdist(mu_t.index_select(0, ii_t).numpy())
         m_sub = m[ii]
         W_sub = m_sub[:, None] * m_sub[None, :]
@@ -847,7 +830,7 @@ def compute_developable_macro_metric(
                         ord_p = vp_idx[np.argsort(asg[vp_idx], kind="mergesort")]
                         splits = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(cnt_sub.astype(np.int64))])
                     sl_p = ord_p[splits[pu]:splits[pu + 1]]
-                    if isinstance(X, torch.Tensor) and X.device.type == "cpu":
+                    if isinstance(X, xp.Tensor) and X.device.type == "cpu":
                         if Xp is None:
                             Xp = X.detach().float().numpy()
                         pts = Xp[sl_p]
@@ -855,7 +838,7 @@ def compute_developable_macro_metric(
                         step_g = max(1, (1 << 24) // max(1, int(X.shape[1])))
                         pts = np.empty((len(sl_p), int(X.shape[1])), dtype=np.float32)
                         for s_g in range(0, len(sl_p), step_g):
-                            idx_p = torch.as_tensor(sl_p[s_g:s_g + step_g], device=X.device, dtype=torch.long)
+                            idx_p = xp.as_tensor(sl_p[s_g:s_g + step_g], device=X.device, dtype=xp.long)
                             pts[s_g:s_g + len(idx_p)] = X.index_select(0, idx_p).detach().cpu().float().numpy()
                     if len(pts) >= 4:
                         pc = pts.astype(np.float64, copy=False) - pts.mean(axis=0, dtype=np.float64, keepdims=True)
@@ -976,12 +959,12 @@ def compute_developable_macro_metric(
                 Ck = C_np[kept_subs]
                 for s0 in range(0, len(miss), 4096):
                     sl = miss[s0:s0 + 4096]
-                    if isinstance(X, torch.Tensor) and X.device.type == "cpu":
+                    if isinstance(X, xp.Tensor) and X.device.type == "cpu":
                         if Xp is None:
                             Xp = X.detach().float().numpy()
                         xm = Xp[sl].astype(np.float64, copy=False)
                     else:
-                        sl_t = torch.as_tensor(sl, device=X.device, dtype=torch.long)
+                        sl_t = xp.as_tensor(sl, device=X.device, dtype=xp.long)
                         xm = X.index_select(0, sl_t).detach().cpu().float().numpy().astype(np.float64, copy=False)
                     d2 = (xm * xm).sum(axis=1, keepdims=True) + c2_ks - 2.0 * (xm @ Ck.T)
                     asg_sel[sl] = np.argmin(d2, axis=1)
@@ -995,32 +978,32 @@ def compute_developable_macro_metric(
                 c2 = (C_np * C_np).sum(axis=1)[None, :]
                 for s0 in range(0, len(miss), 4096):
                     sl = miss[s0:s0 + 4096]
-                    if isinstance(X, torch.Tensor) and X.device.type == "cpu":
+                    if isinstance(X, xp.Tensor) and X.device.type == "cpu":
                         if Xp is None:
                             Xp = X.detach().float().numpy()
                         xm = Xp[sl].astype(np.float64, copy=False)
                     else:
-                        sl_t = torch.as_tensor(sl, device=X.device, dtype=torch.long)
+                        sl_t = xp.as_tensor(sl, device=X.device, dtype=xp.long)
                         xm = X.index_select(0, sl_t).detach().cpu().float().numpy().astype(np.float64, copy=False)
                     d2 = (xm * xm).sum(axis=1, keepdims=True) + c2 - 2.0 * (xm @ C_np.T)
                     asg[sl] = np.argmin(d2, axis=1)
 
     diag = {
         "alpha_geo": round(alpha_eff, 4),
-        "alpha_patch": torch.as_tensor(alpha_patch, dtype=torch.float32),
+        "alpha_patch": xp.as_tensor(alpha_patch, dtype=xp.float32),
         "components": sorted(comp_diags, key=lambda d: -d["mass"])[:6],
     }
     diag["_charts"] = charts
     if did_split:
-        diag["_split_centroids"] = torch.as_tensor(C_np, device=dev, dtype=dtype)
-        diag["_split_assign"] = torch.as_tensor(asg, device=dev, dtype=torch.long)
+        diag["_split_centroids"] = xp.as_tensor(C_np, device=dev, dtype=dtype)
+        diag["_split_assign"] = xp.as_tensor(asg, device=dev, dtype=xp.long)
     if n_comp > 1 and float(alpha_patch.max()) > 0.0:
         # Orientation-averaged anchor distances (no rad2 inflation) used solely to initialize Z0
         # without coiled-3D torque between disconnected developable sheets; D_out[cross] stays ambient.
         D_z0 = D_out.copy()
         cross = labels[:, None] != labels[None, :]
         D_z0[cross] = _pairdist(anchor)[cross]
-        diag["_D_z0"] = torch.as_tensor(D_z0, device=dev, dtype=dtype)
+        diag["_D_z0"] = xp.as_tensor(D_z0, device=dev, dtype=dtype)
     if full_smacof_Z is not None:
-        diag["smacof_Z"] = torch.as_tensor(full_smacof_Z, dtype=torch.float32)
-    return torch.as_tensor(D_out, device=dev, dtype=dtype), alpha_eff, diag
+        diag["smacof_Z"] = xp.as_tensor(full_smacof_Z, dtype=xp.float32)
+    return xp.as_tensor(D_out, device=dev, dtype=dtype), alpha_eff, diag

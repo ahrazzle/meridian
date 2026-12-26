@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 
-import torch
+from . import _arrays as xp
 
 from ._opt_cuda import _launch_ex
 
@@ -189,11 +189,11 @@ def _calibrate(d, kl, dest, *, shared=None, sigma=None):
 def affinities(idx, dist, kl, step, reuse_distances):
     """Return 16-bit square-root codes of the weights, plus the unscaled local sigmas."""
     n, k = idx.shape
-    if idx.dtype != torch.int32 or not idx.is_contiguous() or dist.shape != idx.shape or dist.dtype != torch.float32:
+    if idx.dtype != xp.int32 or not idx.is_contiguous() or dist.shape != idx.shape or dist.dtype != xp.float32:
         raise ValueError("Expected dense int32 neighbours and matching float32 distances")
     if dist.device != idx.device or not idx.is_cuda or not 1 <= kl <= k <= 256:
         raise ValueError("Invalid device or neighbour count for CUDA affinity calibration")
-    prof = torch.empty_like(idx, dtype=torch.int16)
+    prof = xp.empty_like(idx, dtype=xp.int16)
     for a in range(0, n, step):
         _calibrate(dist[a:a+step], kl, prof[a:a+step])
     # The front of the distance array becomes the transient output, but
@@ -201,12 +201,12 @@ def affinities(idx, dist, kl, step, reuse_distances):
     if reuse_distances:
         if not dist.is_contiguous():
             raise ValueError("Expected dense float32 neighbour distances")
-        p = dist.view(torch.int16).view(-1)[:n*k].view(n, k)
+        p = dist.view(xp.int16).view(-1)[:n*k].view(n, k)
     else:
-        p = torch.empty_like(prof)
-    tmp = torch.empty_like(prof[:step])
-    shared = torch.empty_like(dist[:step], memory_format=torch.contiguous_format)
-    sigma = torch.empty(n, device=dist.device, dtype=torch.float32)
+        p = xp.empty_like(prof)
+    tmp = xp.empty_like(prof[:step])
+    shared = xp.empty_like(dist[:step], memory_format=xp.contiguous_format)
+    sigma = xp.empty(n, device=dist.device, dtype=xp.float32)
     for a in range(0, n, step):
         d = dist[a:a+step]
         _run(b"overlap", (idx, prof, shared), (a, len(d), k), len(d))
@@ -220,16 +220,16 @@ def stream_affinities(idx, dist, kl, pool, step=1 << 16):
     profile, never a previously updated affinity, for each shared pair.
     """
     n, k = idx.shape
-    p = pool.host(idx.shape, torch.int16)
+    p = pool.host(idx.shape, xp.int16)
     dev = pool.device
     storage = 6*n*k
     if pool.borrow(storage + 4*step*k*4):
         nb = idx[:]
-        prof = torch.empty(idx.shape, device=dev, dtype=torch.int16)
+        prof = xp.empty(idx.shape, device=dev, dtype=xp.int16)
     else:
         nb = idx
-        prof = pool.host(idx.shape, torch.int16)
-    tmp = torch.empty((min(n, step), k), device=dev, dtype=torch.int16)
+        prof = pool.host(idx.shape, xp.int16)
+    tmp = xp.empty((min(n, step), k), device=dev, dtype=xp.int16)
     for a in range(0, n, step):
         d = dist[a:a+step]
         if nb is idx:
@@ -237,7 +237,7 @@ def stream_affinities(idx, dist, kl, pool, step=1 << 16):
             prof.host[a:a+step].copy_(tmp[:len(d)], non_blocking=True)
         else:
             _calibrate(d, kl, prof[a:a+step])
-    shared = torch.empty_like(tmp, dtype=torch.float32)
+    shared = xp.empty_like(tmp, dtype=xp.float32)
     for a in range(0, n, step):
         d = dist[a:a+step]
         _run(b"overlap", (nb, prof, shared), (a, len(d), k), len(d))

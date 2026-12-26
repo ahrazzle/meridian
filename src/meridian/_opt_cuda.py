@@ -5,7 +5,7 @@ import ctypes
 import struct
 import threading
 
-import torch
+from . import _arrays as xp
 
 from ._cuda import _checked, _compiled
 
@@ -17,6 +17,9 @@ _KERNEL_CACHE: dict[tuple[int, str, bytes, bool], object] = {}
 
 def _get_driver():
     global _CUDA_DRIVER, _CUDA_UNAVAILABLE
+    if xp.native():
+        from ._native import ffi
+        return ffi
     if _CUDA_DRIVER is not None:
         return _CUDA_DRIVER
     if _CUDA_UNAVAILABLE:
@@ -45,6 +48,9 @@ _SLOTS = _Slots()
 
 def _launch_ex(source, name, tensors, scalars, blocks, threads, *, fast_math=False):
     """Launch CUDA kernel accepting int, float, or ctypes scalar arguments; for tensors on the CPU, its twin in `_kernels_cpu`."""
+    if xp.native():
+        xp.state().launch(source, name, (*tensors, *scalars), blocks, threads, fast=fast_math)
+        return True
     dev = next(t.device for t in tensors if t is not None)
     if dev.type == "cpu":
         from ._kernels_cpu import run
@@ -52,10 +58,10 @@ def _launch_ex(source, name, tensors, scalars, blocks, threads, *, fast_math=Fal
     driver = _get_driver()
     if driver is None:
         return False
-    current = torch.cuda.current_device()
+    current = xp.cuda.current_device()
     index = current if dev.index is None else dev.index
     if index != current:
-        with torch.cuda.device(index):
+        with xp.cuda.device(index):
             return _launch_ex(source, name, tensors, scalars, blocks, threads, fast_math=fast_math)
     key = (index, source, name, fast_math)
     kernel = _KERNEL_CACHE.get(key)
@@ -64,7 +70,7 @@ def _launch_ex(source, name, tensors, scalars, blocks, threads, *, fast_math=Fal
     plain = [getattr(s, "value", s) for s in scalars]
     layout = "<" + "Q" * len(tensors) + "".join(["f4x" if isinstance(p, float) else "q" if p is not s else "i4x" for p, s in zip(plain, scalars)])
     struct.pack_into(layout, _SLOTS.room, 0, *[0 if t is None else t.data_ptr() for t in tensors], *plain)
-    _checked(driver.cuLaunchKernel(kernel, blocks, 1, 1, threads, 1, 1, 0, torch.cuda.current_stream(index).cuda_stream, _SLOTS.address, 0))
+    _checked(driver.cuLaunchKernel(kernel, blocks, 1, 1, threads, 1, 1, 0, xp.cuda.current_stream(index).cuda_stream, _SLOTS.address, 0))
     return True
 
 
@@ -496,19 +502,19 @@ extern "C" __global__ void jacobs_step(
 
 class CudaAttraction:
     """Zero-atomic CSR attraction on CUDA (2D & 3D + fused 3D Cauchy P3M)."""
-    def __init__(self, N: int, src: torch.Tensor, dst: torch.Tensor, w: torch.Tensor):
+    def __init__(self, N: int, src: xp.Tensor, dst: xp.Tensor, w: xp.Tensor):
         dev = src.device
-        order = torch.argsort(src)
+        order = xp.argsort(src)
         src_s = src[order]
-        self.indices = dst[order].to(torch.int32).contiguous()
-        self.weights = w[order].to(torch.float32).contiguous()
-        counts = torch.bincount(src_s, minlength=N)
-        indptr = torch.zeros(N + 1, device=dev, dtype=torch.int64)
-        indptr[1:] = torch.cumsum(counts, dim=0).to(torch.int64)
+        self.indices = dst[order].to(xp.int32).contiguous()
+        self.weights = w[order].to(xp.float32).contiguous()
+        counts = xp.bincount(src_s, minlength=N)
+        indptr = xp.zeros(N + 1, device=dev, dtype=xp.int64)
+        indptr[1:] = xp.cumsum(counts, dim=0).to(xp.int64)
         self.indptr = indptr.contiguous()
         self.N = int(N)
 
-    def __call__(self, Y: torch.Tensor, scale: float, out: torch.Tensor, c_tail: float = 0.01) -> bool:
+    def __call__(self, Y: xp.Tensor, scale: float, out: xp.Tensor, c_tail: float = 0.01) -> bool:
         d = Y.shape[1]
         if d == 2:
             return _launch_ex(_CSR_ATT_2D_SRC, b"csr_att_2d",
@@ -578,7 +584,7 @@ def cic_gather_3d_cuda(Y, origin, inv_h_t, mass, Fx, Fy, Fz, scale_t, out, G):
                       (N, int(G), has_m), (N + 255) // 256, 256, fast_math=True)
 
 
-_SUMS3_F64_CACHE: dict[int, torch.Tensor] = {}
+_SUMS3_F64_CACHE: dict[int, xp.Tensor] = {}
 
 
 def lmc_grad_bal_cuda(Y, Y_lm, B_tgt, sums3, out_pt, w_row=None, b_col: bool = False):
@@ -588,16 +594,16 @@ def lmc_grad_bal_cuda(Y, Y_lm, B_tgt, sums3, out_pt, w_row=None, b_col: bool = F
     if D not in (2, 3) or N == 0 or L == 0:
         return False
     if b_col:
-        if D != 2 or (not B_tgt.is_contiguous()) or B_tgt.shape != (L, N) or Y.dtype != torch.float32 or Y_lm.dtype != torch.float32 or B_tgt.dtype != torch.float32:
+        if D != 2 or (not B_tgt.is_contiguous()) or B_tgt.shape != (L, N) or Y.dtype != xp.float32 or Y_lm.dtype != xp.float32 or B_tgt.dtype != xp.float32:
             return False
     elif B_tgt.shape != (N, L):
         return False
-    if sums3.dtype != torch.float64:
-        di = Y.device.index if Y.device.index is not None else torch.cuda.current_device()
-        buf = _SUMS3_F64_CACHE.get(di)
+    if sums3.dtype != xp.float64:
+        di = Y.device.index if Y.device.index is not None else xp.cuda.current_device()
+        buf = xp.cached(_SUMS3_F64_CACHE).get(di)
         if buf is None:
-            buf = torch.empty(3, device=Y.device, dtype=torch.float64)
-            _SUMS3_F64_CACHE[di] = buf
+            buf = xp.empty(3, device=Y.device, dtype=xp.float64)
+            xp.cached(_SUMS3_F64_CACHE)[di] = buf
         sums3 = buf
     sums3.zero_()
     has_w = 1 if w_row is not None else 0
@@ -655,7 +661,7 @@ extern "C" __global__ void bary_spread_nd(
 
 
 def bary_spread_cuda(
-    Z: torch.Tensor, lm_idx: torch.Tensor, B_vals: torch.Tensor, out: torch.Tensor,
+    Z: xp.Tensor, lm_idx: xp.Tensor, B_vals: xp.Tensor, out: xp.Tensor,
     alpha_self: float = 0.0, alpha_spread: float = 1.0,
 ) -> bool:
     """Fused in-place out = alpha_self * out + alpha_spread * sum_k B[i, k] Z[lm_idx[i, k]]."""
@@ -720,22 +726,22 @@ extern "C" __global__ void bary_reduce_nd(
 
 
 def bary_reduce_cuda(
-    Y: torch.Tensor, lm_idx: torch.Tensor, B_vals: torch.Tensor, inv_mass: torch.Tensor,
-    Z_out: torch.Tensor | None = None,
-) -> torch.Tensor | None:
+    Y: xp.Tensor, lm_idx: xp.Tensor, B_vals: xp.Tensor, inv_mass: xp.Tensor,
+    Z_out: xp.Tensor | None = None,
+) -> xp.Tensor | None:
     """Fused Z = (B^T Y) / mass on CUDA (shared-memory accumulation for M <= 512, D <= 4)."""
     N, D = Y.shape
     M = inv_mass.shape[0]
     K = lm_idx.shape[1]
     if Z_out is None:
-        Z_out = torch.zeros((M, D), device=Y.device, dtype=Y.dtype)
+        Z_out = xp.zeros((M, D), device=Y.device, dtype=Y.dtype)
     else:
         Z_out.zero_()
     Yc = Y if Y.is_contiguous() else Y.contiguous()
     lic = lm_idx if lm_idx.is_contiguous() else lm_idx.contiguous()
     bc = B_vals if B_vals.is_contiguous() else B_vals.contiguous()
     blk = (int(N) + 255) // 256
-    if M <= 512 and D <= 4 and Yc.dtype == torch.float32 and bc.dtype == torch.float32 and lic.dtype == torch.int64 and Z_out.dtype == torch.float32 and Z_out.is_contiguous():
+    if M <= 512 and D <= 4 and Yc.dtype == xp.float32 and bc.dtype == xp.float32 and lic.dtype == xp.int64 and Z_out.dtype == xp.float32 and Z_out.is_contiguous():
         ok = _launch_ex(_BARY_REDUCE_SRC, b"bary_reduce_smem", (Yc, lic, bc, Z_out), (int(N), int(M), int(K), int(D)), blk, 256, fast_math=True)
     else:
         ok = _launch_ex(_BARY_REDUCE_SRC, b"bary_reduce_nd", (Yc, lic, bc, Z_out), (int(N), int(K), int(D)), blk, 256, fast_math=True)
@@ -853,9 +859,9 @@ def rfft_spec_2d_cuda(rho_fft, ker_fft, spec_out, z_raw_out, *, clear_z=True):
     if _get_driver() is None:
         return False
     if (
-        rho_fft.ndim != 2 or rho_fft.dtype != torch.complex64
-        or not ker_fft.is_contiguous() or ker_fft.dtype != torch.complex64
-        or not spec_out.is_contiguous() or spec_out.dtype != torch.complex64
+        rho_fft.ndim != 2 or rho_fft.dtype != xp.complex64
+        or not ker_fft.is_contiguous() or ker_fft.dtype != xp.complex64
+        or not spec_out.is_contiguous() or spec_out.dtype != xp.complex64
     ):
         return False
     G2, W = int(rho_fft.shape[0]), int(rho_fft.shape[1])
@@ -1149,10 +1155,10 @@ extern "C" __global__ void patch_grad_2d(
 
 def exact_cauchy_repulsion_2d_cuda(Y, beta_rep: float, mass_pt, F_out, z_f64_buf, z_f32_buf) -> bool:
     """Shared-memory-tiled exact O(N^2) 2D Cauchy repulsion (excludes j == i, zero N x N matrix)."""
-    if Y.dtype != torch.float32 or not Y.is_contiguous() or Y.shape[1] != 2:
+    if Y.dtype != xp.float32 or not Y.is_contiguous() or Y.shape[1] != 2:
         return False
     N = int(Y.shape[0])
-    if N == 0 or (mass_pt is not None and mass_pt.dtype != torch.float32):
+    if N == 0 or (mass_pt is not None and mass_pt.dtype != xp.float32):
         return False
     has_m = 1 if mass_pt is not None else 0
     m_t = mass_pt.contiguous() if mass_pt is not None else Y
@@ -1175,12 +1181,12 @@ def exact_cauchy_repulsion_2d_cuda(Y, beta_rep: float, mass_pt, F_out, z_f64_buf
 
 def patch_grad_2d_cuda(zl, W_p, Bp_mat, inv_m_norm, sums3, gz_out) -> bool:
     """Fused 2-pass 2D patch-centroid distance correlation gradient."""
-    if zl.dtype != torch.float32 or not zl.is_contiguous() or zl.shape[1] != 2:
+    if zl.dtype != xp.float32 or not zl.is_contiguous() or zl.shape[1] != 2:
         return False
     M = int(zl.shape[0])
     if M == 0 or not W_p.is_contiguous() or not Bp_mat.is_contiguous() or not inv_m_norm.is_contiguous():
         return False
-    if W_p.dtype != torch.float32 or Bp_mat.dtype != torch.float32 or inv_m_norm.dtype != torch.float32:
+    if W_p.dtype != xp.float32 or Bp_mat.dtype != xp.float32 or inv_m_norm.dtype != xp.float32:
         return False
     sums3.zero_()
     ok1 = _launch_ex(
@@ -1684,13 +1690,13 @@ extern "C" __global__ void pop_grad_cc_csr_nd(
 """
 
 def bary_var_cuda(
-    Y: torch.Tensor, Z: torch.Tensor, lm_idx: torch.Tensor, B_vals: torch.Tensor,
-    inv_mass: torch.Tensor, v_out: torch.Tensor, t_var: float = 1.0, b2: float = 0.0,
+    Y: xp.Tensor, Z: xp.Tensor, lm_idx: xp.Tensor, B_vals: xp.Tensor,
+    inv_mass: xp.Tensor, v_out: xp.Tensor, t_var: float = 1.0, b2: float = 0.0,
 ) -> bool:
     """Fused v_l = t_var * sum_i (B_{il} / mass_l) ||Y_i - Z_l||^2 + b2 on CUDA."""
-    if Y.dtype != torch.float32 or Z.dtype != torch.float32 or B_vals.dtype != torch.float32 or v_out.dtype != torch.float32:
+    if Y.dtype != xp.float32 or Z.dtype != xp.float32 or B_vals.dtype != xp.float32 or v_out.dtype != xp.float32:
         return False
-    if lm_idx.dtype != torch.int64 or not (Y.is_contiguous() and Z.is_contiguous() and lm_idx.is_contiguous() and B_vals.is_contiguous() and inv_mass.is_contiguous() and v_out.is_contiguous()):
+    if lm_idx.dtype != xp.int64 or not (Y.is_contiguous() and Z.is_contiguous() and lm_idx.is_contiguous() and B_vals.is_contiguous() and inv_mass.is_contiguous() and v_out.is_contiguous()):
         return False
     N, D = int(Y.shape[0]), int(Y.shape[1])
     L = int(Z.shape[0])
@@ -1711,12 +1717,12 @@ def bary_var_cuda(
     return True
 
 
-def _compute_sw_sb_cuda(q_lm: torch.Tensor, B_tgt_T: torch.Tensor, p_row: torch.Tensor,
-                        comp_pt: torch.Tensor | None, comp_lm: torch.Tensor | None, n_comp: int) -> torch.Tensor:
+def _compute_sw_sb_cuda(q_lm: xp.Tensor, B_tgt_T: xp.Tensor, p_row: xp.Tensor,
+                        comp_pt: xp.Tensor | None, comp_lm: xp.Tensor | None, n_comp: int) -> xp.Tensor:
     """Compute constant (sw, sb) pair per component in float64 when caller omits precomputed sw_sb."""
     dev = q_lm.device
     nc_i = max(1, int(n_comp))
-    out = torch.zeros((2 * nc_i,), device=dev, dtype=torch.float64)
+    out = xp.zeros((2 * nc_i,), device=dev, dtype=xp.float64)
     if comp_pt is None or comp_lm is None:
         out[0] = p_row.double().sum() * q_lm.double().sum()
         out[1] = ((q_lm.double().unsqueeze(1) * B_tgt_T.double()).sum(dim=0) * p_row.double()).sum()
@@ -1731,19 +1737,19 @@ def _compute_sw_sb_cuda(q_lm: torch.Tensor, B_tgt_T: torch.Tensor, p_row: torch.
 
 
 def pop_grad_cuda(
-    Y: torch.Tensor, Z: torch.Tensor, tv_ex: torch.Tensor, q_lm: torch.Tensor,
-    B_tgt_T: torch.Tensor, p_row: torch.Tensor, sums: torch.Tensor, out_pt: torch.Tensor,
-    comp_pt: torch.Tensor | None = None, comp_lm: torch.Tensor | None = None, n_comp: int = 1,
-    comp_off: torch.Tensor | None = None, comp_cols: torch.Tensor | None = None,
-    b2: float = 1.0, sw_sb: torch.Tensor | None = None,
-    pt_w: torch.Tensor | None = None, accum: bool = False, zero_sums: bool = True,
+    Y: xp.Tensor, Z: xp.Tensor, tv_ex: xp.Tensor, q_lm: xp.Tensor,
+    B_tgt_T: xp.Tensor, p_row: xp.Tensor, sums: xp.Tensor, out_pt: xp.Tensor,
+    comp_pt: xp.Tensor | None = None, comp_lm: xp.Tensor | None = None, n_comp: int = 1,
+    comp_off: xp.Tensor | None = None, comp_cols: xp.Tensor | None = None,
+    b2: float = 1.0, sw_sb: xp.Tensor | None = None,
+    pt_w: xp.Tensor | None = None, accum: bool = False, zero_sums: bool = True,
 ) -> bool:
     """Frozen one-ended whole-patch correlation gradient (col-major (L, N) B_tgt_T, shifted 3-moment + precomputed sw_sb)."""
     if (comp_pt is None) != (comp_lm is None):
         return False
-    if Y.dtype != torch.float32 or Z.dtype != torch.float32 or B_tgt_T.dtype != torch.float32 or out_pt.dtype != torch.float32:
+    if Y.dtype != xp.float32 or Z.dtype != xp.float32 or B_tgt_T.dtype != xp.float32 or out_pt.dtype != xp.float32:
         return False
-    if tv_ex.dtype != torch.float32 or q_lm.dtype != torch.float32 or p_row.dtype != torch.float32 or sums.dtype != torch.float64:
+    if tv_ex.dtype != xp.float32 or q_lm.dtype != xp.float32 or p_row.dtype != xp.float32 or sums.dtype != xp.float64:
         return False
     N, D = int(Y.shape[0]), int(Y.shape[1])
     L = int(Z.shape[0])
@@ -1758,7 +1764,7 @@ def pop_grad_cuda(
         return False
     if sw_sb is None:
         sw_sb = _compute_sw_sb_cuda(q_lm, B_tgt_T, p_row, comp_pt, comp_lm, int(n_comp))
-    elif sw_sb.dtype != torch.float64 or not sw_sb.is_contiguous() or sw_sb.numel() < 2 * nc_eff:
+    elif sw_sb.dtype != xp.float64 or not sw_sb.is_contiguous() or sw_sb.numel() < 2 * nc_eff:
         return False
     if zero_sums:
         sums.zero_()
@@ -1770,15 +1776,15 @@ def pop_grad_cuda(
         nc_i = int(n_comp)
         if nc_i <= 0:
             out_pt.zero_(); return True
-        if comp_pt.dtype != torch.int32 or comp_lm.dtype != torch.int32 or comp_pt.shape != (N,) or comp_lm.shape != (L,) or not (comp_pt.is_contiguous() and comp_lm.is_contiguous()):
+        if comp_pt.dtype != xp.int32 or comp_lm.dtype != xp.int32 or comp_pt.shape != (N,) or comp_lm.shape != (L,) or not (comp_pt.is_contiguous() and comp_lm.is_contiguous()):
             return False
         if comp_off is None or comp_cols is None:
             return False
-        if comp_off.dtype != torch.int32 or comp_cols.dtype != torch.int32 or comp_off.shape != (nc_i + 1,) or not (comp_off.is_contiguous() and comp_cols.is_contiguous()):
+        if comp_off.dtype != xp.int32 or comp_cols.dtype != xp.int32 or comp_off.shape != (nc_i + 1,) or not (comp_off.is_contiguous() and comp_cols.is_contiguous()):
             return False
-        ptw_arg: torch.Tensor | None = None
+        ptw_arg: xp.Tensor | None = None
         if pt_w is not None:
-            if pt_w.dtype != torch.float32 or pt_w.numel() != N or not pt_w.is_contiguous():
+            if pt_w.dtype != xp.float32 or pt_w.numel() != N or not pt_w.is_contiguous():
                 return False
             ptw_arg = pt_w
         acc_i = 1 if accum else 0
@@ -1856,8 +1862,8 @@ extern "C" __global__ void bary_mom_fin(
 
 
 def bary_moments_cuda(
-    Y: torch.Tensor, lm_idx: torch.Tensor, B_vals: torch.Tensor, inv_mass: torch.Tensor,
-    mom_buf: torch.Tensor, Z_out: torch.Tensor, v_out: torch.Tensor,
+    Y: xp.Tensor, lm_idx: xp.Tensor, B_vals: xp.Tensor, inv_mass: xp.Tensor,
+    mom_buf: xp.Tensor, Z_out: xp.Tensor, v_out: xp.Tensor,
     t_var: float = 1.0, b2: float = 0.0,
 ) -> bool:
     """Fused 1-pass float64 smem centroid + parallel-axis variance (M <= 512, D <= 3); falls back cleanly otherwise."""
@@ -1866,7 +1872,7 @@ def bary_moments_cuda(
     K = int(lm_idx.shape[1])
     if M > 512 or D > 3 or N == 0 or M == 0:
         return False
-    if Y.dtype != torch.float32 or B_vals.dtype != torch.float32 or inv_mass.dtype != torch.float32 or Z_out.dtype != torch.float32 or v_out.dtype != torch.float32 or lm_idx.dtype != torch.int64 or mom_buf.dtype != torch.float64:
+    if Y.dtype != xp.float32 or B_vals.dtype != xp.float32 or inv_mass.dtype != xp.float32 or Z_out.dtype != xp.float32 or v_out.dtype != xp.float32 or lm_idx.dtype != xp.int64 or mom_buf.dtype != xp.float64:
         return False
     if mom_buf.numel() < M * (D + 2) or Z_out.shape != (M, D) or v_out.shape != (M,):
         return False

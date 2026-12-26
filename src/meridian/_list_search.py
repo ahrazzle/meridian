@@ -1,7 +1,7 @@
 """Exact top k over the inverted lists selected for a new row (CUDA)."""
 from __future__ import annotations
 
-import torch
+from . import _arrays as xp
 
 from ._opt_cuda import _launch_ex
 
@@ -185,6 +185,19 @@ __device__ __forceinline__ double squared(const float* X, const float* q, int ld
     return dist;
 }
 
+// Score every survivor of the integer screen in the same order as a
+// complete page. The counters group the unordered queue by query.
+extern "C" __global__ void selected(const float* X, const float* Q, const int2* hits,
+        const int* ends, int* step, double* score, int* id, int n, int ld, int d, int pitch) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int2 p = hits[i];
+    double s = squared(X, Q + (long long)p.x * pitch, ld, d, p.y);
+    int pos = atomicAdd(step+p.x, 1) + (p.x ? ends[p.x-1] : 0);
+    score[pos] = s;
+    id[pos] = p.y;
+}
+
 // A lane may supply all k winners. Refill only that lane, strictly after
 // the last emitted (distance, id). Repeating an exact comparison is safe.
 __device__ __forceinline__ void next_keys(const float* X, const float* q, int ld, int d,
@@ -337,13 +350,13 @@ extern "C" __global__ void xnorm(const float* X, float* x2, int ld, int d, int n
 
 def _strict_fp32_matmul(is_cuda: bool) -> bool:
     """Use a float-error bound only if no backend can lower the product precision."""
-    if not is_cuda or torch.is_autocast_enabled():
+    if not is_cuda or xp.is_autocast_enabled():
         return False
     try:
-        if (getattr(torch.backends.cuda.matmul, "fp32_precision", "none") not in ("ieee", "none")
-                or getattr(torch.backends, "fp32_precision", "ieee") not in ("ieee", "none")):
+        if (getattr(xp.backends.cuda.matmul, "fp32_precision", "none") not in ("ieee", "none")
+                or getattr(xp.backends, "fp32_precision", "ieee") not in ("ieee", "none")):
             return False
-        return torch.get_float32_matmul_precision() == "highest"
+        return xp.get_float32_matmul_precision() == "highest"
     except RuntimeError:
         # Some versions reject legacy precision queries after a backend-specific
         # setting. No certified lower-precision screen in that case.
@@ -361,16 +374,16 @@ def transfer_euclidean(rows, shift, scale, device):
 
     assert device.type == "cuda"
     if not len(rows):
-        return torch.empty((0, rows.shape[1]), device=device, dtype=torch.float32)
+        return xp.empty((0, rows.shape[1]), device=device, dtype=xp.float32)
     dtype = np.float32 if rows.dtype == np.float32 else np.float64
     x = np.require(rows, dtype=dtype, requirements=["C", "W", "A"])
-    out = torch.as_tensor(x, device=device).double()
+    out = xp.as_tensor(x, device=device).double()
     if shift is not None:
-        out.sub_(torch.as_tensor(shift, device=device, dtype=torch.float64))
+        out.sub_(xp.as_tensor(shift, device=device, dtype=xp.float64))
     if scale > 0:
-        out.div_(torch.tensor(scale, device=device, dtype=torch.float64))
-    lo, hi = torch.aminmax(out)
-    bound = torch.finfo(torch.float32).max
+        out.div_(xp.tensor(scale, device=device, dtype=xp.float64))
+    lo, hi = xp.aminmax(out)
+    bound = xp.finfo(xp.float32).max
     if not bool((lo >= -bound) & (hi <= bound)):
         if not np.isfinite(x).all():
             raise ValueError("Input contains NaN or Inf values; clean or impute before calling fit/transform().")
@@ -378,10 +391,10 @@ def transfer_euclidean(rows, shift, scale, device):
     return out.float()
 
 
-def transfer_reference(X: torch.Tensor, device: torch.device) -> torch.Tensor:
+def transfer_reference(X: xp.Tensor, device: xp.device) -> xp.Tensor:
     """A single device copy in column-major order: each lane reads four adjacent rows at a time."""
     n, d = X.shape
-    ref = torch.empty((d, (n + 3) // 4 * 4), device=device, dtype=X.dtype).T
+    ref = xp.empty((d, (n + 3) // 4 * 4), device=device, dtype=X.dtype).T
     ref[n:].zero_()
     ref = ref[:n]
     step = max(1, (1 << 24) // max(d, 1))
@@ -392,7 +405,7 @@ def transfer_reference(X: torch.Tensor, device: torch.device) -> torch.Tensor:
 
 def _exact_lists(X, Q, tab, ends, k):
     """Direct double differences for unsupported layouts or without CUDA bindings."""
-    ids = torch.empty((len(Q), k), device=Q.device, dtype=torch.long)
+    ids = xp.empty((len(Q), k), device=Q.device, dtype=xp.long)
     if not len(Q):
         return ids
     starts = ends[tab.long()].long()
@@ -408,13 +421,13 @@ def _exact_lists(X, Q, tab, ends, k):
         best = q.new_full((len(q), k), float("inf"))
         keep = ids.new_full((len(q), k), -1)
         for b in range(0, width, capacity):
-            at = torch.arange(b, min(b + capacity, width), device=X.device).expand(len(q), -1).contiguous()
-            cols = torch.searchsorted(offsets[sl], at, right=True).clamp_max_(tab.shape[1] - 1)
+            at = xp.arange(b, min(b + capacity, width), device=X.device).expand(len(q), -1).contiguous()
+            cols = xp.searchsorted(offsets[sl], at, right=True).clamp_max_(tab.shape[1] - 1)
             idx = at + (starts[sl] + sizes[sl] - offsets[sl]).gather(1, cols)
             idx.masked_fill_(at >= offsets[sl, -1:], -1)
             ds = (X[idx.clamp_min(0)].double() - q[:, None]).square_().sum(2).masked_fill_(idx < 0, float("inf"))
-            merged, rows = torch.cat((keep, idx), 1).sort(1)
-            dist = torch.cat((best, ds), 1).gather(1, rows)
+            merged, rows = xp.cat((keep, idx), 1).sort(1)
+            dist = xp.cat((best, ds), 1).gather(1, rows)
             where = dist.argsort(dim=1, stable=True)[:, :k]
             best, keep = dist.gather(1, where), merged.gather(1, where)
         ids[sl] = keep
@@ -428,17 +441,17 @@ def _page_search(X, Q, tab, ends, k, source, prefix, n_pages, page_size, ids):
         return True
     m, w = tab.shape
     ptr = prefix[::w].contiguous()
-    pairs = torch.repeat_interleave(prefix.diff(), output_size=n_pages).long()
+    pairs = xp.repeat_interleave(prefix.diff(), output_size=n_pages).long()
     labels = tab.view(-1)[pairs].long()
-    page = torch.arange(n_pages, device=X.device, dtype=torch.int32) - prefix[pairs]
+    page = xp.arange(n_pages, device=X.device, dtype=xp.int32) - prefix[pairs]
     lo = ends[labels] + page * page_size
     hi = lo + (ends[labels + 1] - lo).clamp_max_(page_size)
-    work = torch.stack((lo, hi, (pairs // w).int()), dim=1)
+    work = xp.stack((lo, hi, (pairs // w).int()), dim=1)
     order = lo.argsort(stable=True).int()
     keys = ids.new_empty((n_pages, k))
     lower = ptr.new_empty(n_pages)
     limits = X.new_empty(m)
-    scores = X.new_empty(keys.shape, dtype=torch.float64)
+    scores = X.new_empty(keys.shape, dtype=xp.float64)
     args = (n_pages, X.stride(1), X.shape[1], k)
     # Certification and exact refinement consume no query-to-host decisions.
     # The final two kernels return immediately for certified queries.
@@ -460,10 +473,10 @@ def _matrix_tile(X, Q, lists, ends, k, source, x2, size, ids):
     order = t.argsort(stable=True)
     labels = t[order].long()
     sizes = ends[labels + 1] - ends[labels]
-    address = torch.empty_like(sizes)
-    address[order] = sizes.cumsum(0, dtype=torch.int32) - sizes
-    bounds = torch.searchsorted(labels, torch.arange(len(ends), device=X.device), out_int32=True)
-    ranges, starts = torch.stack((bounds, ends)).tolist()
+    address = xp.empty_like(sizes)
+    address[order] = sizes.cumsum(0, dtype=xp.int32) - sizes
+    bounds = xp.searchsorted(labels, xp.arange(len(ends), device=X.device), out_int32=True)
+    ranges, starts = xp.stack((bounds, ends)).tolist()
     queries = order // w
     dots = X.new_empty(size)
     at = 0
@@ -472,20 +485,20 @@ def _matrix_tile(X, Q, lists, ends, k, source, x2, size, ids):
         lo, hi = starts[c:c + 2]
         if a != b and lo != hi:
             block = (b - a) * (hi - lo)
-            torch.mm(Q[queries[a:b]], X[lo:hi].T, out=dots[at:at + block].view(b - a, hi - lo))
+            xp.mm(Q[queries[a:b]], X[lo:hi].T, out=dots[at:at + block].view(b - a, hi - lo))
             at += block
     # Bound the absolute sum of squared-norm and dot-product terms by
     # 2*(|x|^2 + |q|^2); eps is twice unit roundoff. Include underflow.
     q2 = Q.double().square_().sum(1).float()
-    g = (d + 6) * torch.finfo(torch.float32).eps
+    g = (d + 6) * xp.finfo(xp.float32).eps
     limit = X.new_empty(m)
     capacity = k * w  # no more ids than the ordinary k per list
     count = ends.new_zeros(m)
     rows = ids.new_zeros((m, capacity))
-    scores = X.new_empty(rows.shape, dtype=torch.float64)
-    ptr = torch.arange(m + 1, device=X.device, dtype=torch.int32) * w
+    scores = X.new_empty(rows.shape, dtype=xp.float64)
+    ptr = xp.arange(m + 1, device=X.device, dtype=xp.int32) * w
     ok = (_launch_ex(source, b"intervals", (x2, q2, dots, address, ends, lists, limit),
-                     (w, k, 2 * g / (1 - g), (d + 6) * torch.finfo(torch.float32).tiny), m, 256)
+                     (w, k, 2 * g / (1 - g), (d + 6) * xp.finfo(xp.float32).tiny), m, 256)
           and _launch_ex(source, b"collect", (dots, address, ends, lists, limit, count, rows),
                          (w, capacity), len(t), 128)
           and _launch_ex(source, b"shortlist", (X, Q, count, rows, scores),
@@ -503,14 +516,16 @@ def _products(X, Q, tab, ends, k, source, ids, x2_cache=None):
 
     m, w = tab.shape
     d = X.shape[1]
-    if (k > 256 or tab.numel() > (1 << 23) or not _strict_fp32_matmul(True)
-            or (d + 6) * torch.finfo(torch.float32).eps >= 1):
+    # The driver uses a shared integer screen for dense batches. Do
+    # not build a separate float product per list for a sparse tail.
+    if (xp.native() or k > 256 or tab.numel() > (1 << 23) or not _strict_fp32_matmul(True)
+            or (d + 6) * xp.finfo(xp.float32).eps >= 1):
         return None
     # At most one matrix as large as the input, never above 512 MiB; scale the
     # per-list pair threshold inversely with width above 256 features so wide
     # inputs move to tiled matrix products as soon as feature bandwidth saturates.
     budget = min(X.numel(), 1 << 27)
-    base_wave = torch.cuda.get_device_properties(X.device).multi_processor_count * 32 * 128
+    base_wave = xp.cuda.get_device_properties(X.device).multi_processor_count * 32 * 128
     wave = max(1, (base_wave * 256) // max(d, 256))
     if min(budget, m * len(X)) < (len(ends) - 1) * wave:
         return None
@@ -539,7 +554,7 @@ def _products(X, Q, tab, ends, k, source, ids, x2_cache=None):
             return None
         redo.append(overflow + a)
         a = b
-    return torch.cat(redo)
+    return xp.cat(redo)
 
 
 def scan_lists(X, Q, tab, ends, k, source=_SCAN, x2_cache=None):
@@ -556,20 +571,20 @@ def scan_lists(X, Q, tab, ends, k, source=_SCAN, x2_cache=None):
     assert w and k and X.shape[1] > 0 and X.shape[1] == Q.shape[1]
     stride, col_stride = X.stride()
     pitch = (len(X) + 3) // 4 * 4
-    if (not Q.is_cuda or not torch.version.cuda or X.dtype != torch.float32 or Q.dtype != X.dtype
+    if (not Q.is_cuda or not xp.version.cuda or X.dtype != xp.float32 or Q.dtype != X.dtype
             or max(pitch, stride, col_stride, X.shape[1]) >= (1 << 31)):
         return _exact_lists(X, Q, tab, ends, k)
-    assert ends.dtype == torch.int32 and tab.dtype == torch.int16
+    assert ends.dtype == xp.int32 and tab.dtype == xp.int16
     assert ends.is_contiguous() and tab.is_contiguous() and ends.device == tab.device == X.device == Q.device
     # Never vector-load past the last backed element or from an unaligned pointer.
     end = X.storage_offset() + (X.shape[1] - 1) * col_stride + pitch
     if (stride != 1 or col_stride % 4 or col_stride < pitch or X.data_ptr() % 16
             or end * X.element_size() > X.untyped_storage().nbytes()):
         X = transfer_reference(X, X.device)
-    ids = torch.empty((m, k), device=Q.device, dtype=torch.long)
+    ids = xp.empty((m, k), device=Q.device, dtype=xp.long)
     try:
         todo = _products(X, Q, tab, ends, k, source, ids, x2_cache=x2_cache)
-    except torch.cuda.OutOfMemoryError:
+    except xp.cuda.OutOfMemoryError:
         # Matrix scratch is optional. The page layout streams the same rows.
         todo = None
     if todo is not None:
@@ -580,14 +595,14 @@ def scan_lists(X, Q, tab, ends, k, source=_SCAN, x2_cache=None):
     # A page holds up to a warp's 32 passes over four rows per lane. Split
     # oversized lists before dispatch; a single warp never owns a giant list.
     page_size = max(128, (((32 * 32 * 4) * 256) // max(X.shape[1], 256)) // 128 * 128)
-    parts = torch.div(ends.diff().long() + page_size - 1, page_size, rounding_mode="floor").int()
+    parts = xp.div(ends.diff().long() + page_size - 1, page_size, rounding_mode="floor").int()
     # Bound both the planning pass and the (packed key, double score) workspace.
     step = max(1, (1 << 23) // w)
     capacity = (1 << 23) // max(4, k)
     for a in range(0, m, step):
         plan = tab[a:a + step]
         counts = parts.index_select(0, plan.view(-1).int())
-        prefix = torch.cat((counts.new_zeros(1, dtype=torch.long), counts.cumsum(0)))
+        prefix = xp.cat((counts.new_zeros(1, dtype=xp.long), counts.cumsum(0)))
         totals = prefix[::w].tolist()
         b = 0
         while b < len(plan):
@@ -619,12 +634,12 @@ def exhaustive_ids(X, q, lengths, k):
 
     n, d = X.shape
     assert d > 0
-    fi = torch.finfo(torch.float32)
+    fi = xp.finfo(xp.float32)
     g = (d + 6) * fi.eps
     screen = g < 1 and _strict_fp32_matmul(q.is_cuda)
     if screen:
-        queries = torch.cat((-2 * q / lengths[:, None], lengths.reciprocal()[:, None]), 1).float()
-    ids = torch.zeros((len(q), k), device=q.device, dtype=torch.long)
+        queries = xp.cat((-2 * q / lengths[:, None], lengths.reciprocal()[:, None]), 1).float()
+    ids = xp.zeros((len(q), k), device=q.device, dtype=xp.long)
     top = q.new_full((len(q), k), float("inf"))
     # Bound both a block of dense products and the gather of shortlisted coordinates.
     block = max(k, (1 << 23) // d)
@@ -634,7 +649,7 @@ def exhaustive_ids(X, q, lengths, k):
         width = min(len(x), 2 * k)
         step = max(1, min((1 << 25) // len(x), (1 << 23) // (width * d)))
         if screen:
-            ref = torch.cat((x, x2[:, None]), 1).float()
+            ref = xp.cat((x, x2[:, None]), 1).float()
             r2 = x2.max()
             # Sum of absolute terms <= 2 |x| + |x|² / |q| by Cauchy-Schwarz.
             # Include rounded inputs, multiply-adds, final rounding and underflow.
@@ -657,7 +672,7 @@ def exhaustive_ids(X, q, lengths, k):
                     j[todo], scores[todo] = where, vals
             else:
                 scores, j = far_rank_scores(u, x, x2, scale).topk(width, 1, largest=False)
-            vals, where = torch.cat((top[sl], scores), 1).topk(k, 1, largest=False)
-            ids[sl] = torch.cat((ids[sl], j + a), 1).gather(1, where)
+            vals, where = xp.cat((top[sl], scores), 1).topk(k, 1, largest=False)
+            ids[sl] = xp.cat((ids[sl], j + a), 1).gather(1, where)
             top[sl] = vals
     return ids

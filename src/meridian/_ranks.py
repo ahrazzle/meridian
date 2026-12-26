@@ -27,8 +27,9 @@ from __future__ import annotations
 import math
 
 import numpy as np
-import torch
+from . import _arrays as xp
 
+from ._cuda import WARP, capacity
 from ._map_tree import MapTree
 from ._opt_cuda import _launch_ex
 
@@ -39,6 +40,104 @@ _PER = 4               # rows that stand for the edge of a disc with more than k
 _ENTROPY = 1e-3        # weight of the entropy of the map beside the mean recall: small, but no two rows may end on one place
 
 _SRC = r"""
+// Powers of the recall kernel, accumulated from the least significant bit up.
+__device__ __forceinline__ float slope(float u, float p, int size) {
+    float t = 4.f / (u + 2.f + 1.f / u);
+    for (int e = size; e; e >>= 1, t *= t) if (e & 1) p *= t;
+    return p;
+}
+
+// When the columns fit in a warp, give one column to each lane. Carry
+// the original ordinal below the squared distance so the sort is stable.
+constexpr unsigned full = 0xffffffffu;
+__device__ __forceinline__ unsigned long long sort_lane(unsigned long long x, int lane) {
+    #pragma unroll
+    for (int g = 2; g <= 32; g <<= 1) {
+        #pragma unroll
+        for (int s = g >> 1; s; s >>= 1) {
+            auto t = __shfl_xor_sync(full, x, s);
+            x = bool(lane & g) ^ bool(lane & s) ? max(t, x) : min(t, x);
+        }
+    }
+    return x;
+}
+
+extern "C" __global__ void rank_warp(const float* __restrict__ Y, const int* __restrict__ T, const int* __restrict__ W, const int* __restrict__ ladder, const float* __restrict__ share,
+    const int* __restrict__ rank, const float* __restrict__ weight, float* __restrict__ g, float* __restrict__ radius, const float* __restrict__ lack, const int N, const int first, const int m, const int w, const int near, const int sizes, const int middle, const float entropy) {
+    const int i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (i >= N) return;
+    const float x = Y[2LL * (first + i)], y = Y[2LL * (first + i) + 1];
+    int j = lane < w ? W[(long long)i * w + lane] : 0;
+    float dx = x - Y[2LL * j], dy = y - Y[2LL * j + 1], d = fmaxf(dx * dx + dy * dy, 1e-30f);
+    auto sorted = sort_lane(lane < near ? (unsigned long long)__float_as_uint(d) << 32 | lane : ~0ULL, lane);
+    int col = lane < near ? int(sorted) : lane;
+    j = __shfl_sync(full, j, col); d = __shfl_sync(full, d, col);
+    dx = __shfl_sync(full, dx, col); dy = __shfl_sync(full, dy, col);
+    const int t = lane < m ? T[(long long)i * m + lane] : 0;
+    const float ux = x - Y[2LL * t], uy = y - Y[2LL * t + 1], len = fmaxf(ux * ux + uy * uy, 1e-30f);
+    const int size = lane < sizes ? ladder[3 * lane] : 0;
+    const int from = lane < sizes ? ladder[3 * lane + 1] : 0, to = lane < sizes ? ladder[3 * lane + 2] : 1;
+    const float factor = lane < sizes ? share[lane] : 0.f, logd = logf(d);
+    float mean = 0.f;
+    for (int q = from; __any_sync(full, q < to); ++q) {
+        float v = __shfl_sync(full, logd, q & 31);
+        if (q < to) mean += v;
+    }
+    mean /= to - from;
+    const float inverse = expf(-mean);
+    if (lane == middle) radius[i] = expf(0.5f * mean);
+    float missing = 0.f;
+    if (lack) {
+        int inside = __shfl_sync(full, size, middle);
+        float sum = lack[first + i], at = lack[j];
+        for (int q = 0; q < inside; ++q) sum += __shfl_sync(full, at, q);
+        missing = fmaxf(sum, 0.f) / (1 + inside);
+    }
+    // Each patch of shared memory belongs to one warp. Lanes first
+    // write a row, then read a column; a bank of padding separates rows.
+    __shared__ float transpose[4][SIZES][33];
+    auto table = transpose[threadIdx.x >> 5];
+    const float weight_q = lane < m ? weight[lane] : 0.f;
+    const int rank_q = lane < m ? rank[lane] : 0x7fffffff;
+    float pull = 0.f, edge = 0.f;
+    for (int z = sizes - 1; z >= 0; --z) {
+        int k = __shfl_sync(full, size, z);
+        float u = len * __shfl_sync(full, inverse, z), coef = __shfl_sync(full, factor, z) * weight_q;
+        float p = k >= rank_q ? slope(u, coef, k) : 0.f;
+        pull += p; table[z][lane] = p;
+    }
+    __syncwarp();
+    if (lane < sizes) {
+        float held = 0.f;
+        for (int q = 0; q < m; ++q) held += table[lane][q];
+        if (lane == middle) held += missing;
+        if (lane == 0 && size == 1) held += entropy;
+        edge = held / (to - from);
+    }
+    float back = 0.f;
+    for (int z = 0; z < sizes; ++z) {
+        int a = __shfl_sync(full, from, z), b = __shfl_sync(full, to, z);
+        float value = __shfl_sync(full, edge, z);
+        if (lane >= a && lane < b) back += value;
+    }
+    // Form exactly the products that the opposite ends receive, before
+    // accumulating our two coordinates in their original order.
+    pull /= len;
+    float push = back / d;
+    __syncwarp();
+    table[0][lane] = __fmul_rn(pull, ux); table[1][lane] = __fmul_rn(pull, uy);
+    table[2][lane] = __fmul_rn(-push, dx); table[3][lane] = __fmul_rn(-push, dy);
+    __syncwarp();
+    float along = 0.f;
+    if (lane < 2) {
+        for (int q = 0; q < m; ++q) along += table[lane][q];
+        for (int q = 0; q < w; ++q) along += table[2 + lane][q];
+    }
+    if (lane < m && t >= first) { atomicAdd(g + 2LL * (t - first), -pull * ux); atomicAdd(g + 2LL * (t - first) + 1, -pull * uy); }
+    if (lane < w && j >= first) { atomicAdd(g + 2LL * (j - first), push * dx); atomicAdd(g + 2LL * (j - first) + 1, push * dy); }
+    if (lane < 2) atomicAdd(g + 2LL * i + lane, along);
+}
+
 extern "C" __global__ void rank_forces(const float* __restrict__ Y, const int* __restrict__ T, const int* __restrict__ W, const int* __restrict__ ladder, const float* __restrict__ share,
     const int* __restrict__ rank, const float* __restrict__ weight, float* __restrict__ g, float* __restrict__ radius, const float* __restrict__ lack, const int N, const int first, const int m, const int w, const int near, const int sizes, const int middle, const float entropy) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -68,8 +167,7 @@ extern "C" __global__ void rank_forces(const float* __restrict__ Y, const int* _
         float pull = 0.f;
         for (int z = sizes - 1; z >= 0 && ladder[3 * z] >= rank[q]; --z) {
             const float u = d * inverse[z];
-            float p = share[z] * weight[q], t = 4.f / (u + 2.f + 1.f / u);
-            for (int e = ladder[3 * z]; e; e >>= 1, t *= t) if (e & 1) p *= t;
+            float p = slope(u, share[z] * weight[q], ladder[3 * z]);
             pull += p; held[z] += p;
         }
         pull /= d;
@@ -133,7 +231,11 @@ def ladder(N: int, k: int, known: int, sizes: tuple[int, ...] | None = None) -> 
 
 
 def source(steps: list, columns: list) -> str:
-    return f"#define COLUMNS {len(columns)}\n#define SIZES {len(steps)}\n" + _SRC
+    # The full ladder counts down by halves from 4k; at least k columns
+    # are ranked. Keep enough space for that whole tile and any custom list.
+    width = capacity(len(columns))
+    depth = max(len(steps), 2 + (4 * width - 1).bit_length())
+    return f"#define COLUMNS {width}\n#define SIZES {depth}\n" + _SRC
 
 
 class _Recall:
@@ -142,49 +244,54 @@ class _Recall:
 
     def __init__(self, near, first: int, k: int, known: int, sizes: tuple[int, ...] | None = None, around=None):
         self.rows, self.first, self.around, dev = len(near), first, around, near.device
-        self.near = near.to(torch.int32).contiguous() if torch.is_tensor(near) else near
+        self.near = near.to(xp.int32).contiguous() if xp.is_tensor(near) else near
         self.sizes, self.columns, self.ranked = ladder(first + self.rows, k, known, sizes)
         if self.sizes:
-            ints, floats = (lambda v: torch.tensor(v, device=dev, dtype=torch.int32)), (lambda v: torch.tensor(v, device=dev, dtype=torch.float32))
+            ints, floats = (lambda v: xp.tensor(v, device=dev, dtype=xp.int32)), (lambda v: xp.tensor(v, device=dev, dtype=xp.float32))
             ranks, weight = kept_ranks(k, known)
             share = [math.exp(math.lgamma(2 * s) - 2 * math.lgamma(s) - s * math.log(4.0)) / s for s, _, _ in self.sizes]
             self.fixed = ints(self.sizes), floats(share), ints(ranks) + 1, floats(weight)
             self.middle = max(z for z, (s, _, _) in enumerate(self.sizes) if s <= k)              # the size that gives a row its unit of length
-            self.code, self.radius = source(self.sizes, self.columns), torch.empty(self.rows, device=dev)
+            self.code, self.radius = source(self.sizes, self.columns), xp.empty(self.rows, device=dev)
 
-    def search(self, Y: torch.Tensor) -> None:
+    def search(self, Y: xp.Tensor) -> None:
         """The rows around every one of them on the map. A row is not its own neighbour."""
         if not self.first:
             self.around = MapTree(Y).nearest(None, max(self.columns) + 1, self.columns, self.around)
             return
         around = MapTree(Y).nearest(Y[self.first:].contiguous(), max(self.columns) + 2)
-        own = around == torch.arange(self.first, self.first + self.rows, device=Y.device)[:, None]
+        own = around == xp.arange(self.first, self.first + self.rows, device=Y.device)[:, None]
         own[:, -1] |= ~own.any(1)
-        self.around = around[~own].view(self.rows, -1)[:, self.columns].to(torch.int32).contiguous()
+        self.around = around[~own].view(self.rows, -1)[:, self.columns].to(xp.int32).contiguous()
 
-    def forces(self, Y: torch.Tensor, g: torch.Tensor, lack: torch.Tensor | None = None) -> None:
+    def forces(self, Y: xp.Tensor, g: xp.Tensor, lack: xp.Tensor | None = None) -> None:
         """Adds the downhill direction to g. lack: how much less room every row of the map has than it should keep, as the logarithm of a radius."""
-        _run(self.code, b"rank_forces", (Y, self.near, self.around, *self.fixed, g, self.radius, lack), (self.rows, self.first, self.near.shape[1], len(self.columns), self.ranked, len(self.sizes), self.middle, _ENTROPY), self.rows)
+        m, w, sizes = self.near.shape[1], len(self.columns), len(self.sizes)
+        lanes = WARP if Y.is_cuda and max(m, w, sizes) <= WARP else 1
+        _run(self.code, b"rank_warp" if lanes == WARP else b"rank_forces",
+             (Y, self.near, self.around, *self.fixed, g, self.radius, lack),
+             (self.rows, self.first, m, w, self.ranked, sizes, self.middle, _ENTROPY), self.rows * lanes)
 
-    def mean_around(self, x: torch.Tensor, step: int = 1 << 20) -> torch.Tensor:
+    def mean_around(self, x: xp.Tensor, step: int = 1 << 20) -> xp.Tensor:
         """For every row the mean of x over the rows up to the edge of its largest disc."""
-        ranks = torch.tensor([-1, *self.columns, 2 * self.columns[-1] - self.columns[-2]], device=x.device, dtype=x.dtype)
+        tail = (2 * self.columns[-1] - self.columns[-2]) if len(self.columns) >= 2 else (2 * self.columns[-1] + 1)
+        ranks = xp.tensor([-1, *self.columns, tail], device=x.device, dtype=x.dtype)
         share = 0.5 * (ranks[2:] - ranks[:-2])                                           # the ranks that every column stands for
-        share, out = share / share.sum(), torch.empty_like(x)
-        if not torch.is_tensor(self.around):
-            torch.cuda.synchronize(x.device)                                             # the device may still be writing the table
+        share, out = share / share.sum(), xp.empty_like(x)
+        if not xp.is_tensor(self.around):
+            xp.cuda.synchronize(x.device)                                             # the device may still be writing the table
         for a in range(0, len(x), step):
             out[a:a + step] = (x[self.around[a:a + step].long()] * share).sum(1)             # row by row: the same for any number of threads
         return out
 
 
-def _climb(y: torch.Tensor, terms: list, epochs: int, copied: torch.Tensor | None = None, keep: bool = False) -> bool:
+def _climb(y: xp.Tensor, terms: list, epochs: int, copied: xp.Tensor | None = None, keep: bool = False) -> bool:
     """Moves the rows y uphill on the sum of `terms`: recalls, each with the map it looks at, of which y is a part. keep: every place keeps its room; all rows move then. False
     if there is nothing to do."""
     terms, steps = [(term, at) for term, at in terms if term.sizes], round(_STEPS * epochs)
     if not terms or steps < 1:
         return False
-    g, typical, search = torch.zeros_like(y), 0.0, {steps * z // _LISTS for z in range(_LISTS)}
+    g, typical, search = xp.zeros_like(y), 0.0, {steps * z // _LISTS for z in range(_LISTS)}
     room = wanted = lack = None
     for step in range(steps):
         for term, at in terms:
@@ -216,28 +323,28 @@ def _paged(table, k: int, known: int, pages, step: int = 1 << 18) -> tuple:
     for width in (len(ranks), len(ladder(N, k, known)[1])):
         there = 4 * N * width <= free
         free -= 4 * N * width * there
-        tables.append(torch.empty((N, width), device=pages.device, dtype=torch.int32) if there else pages.host((N, width), torch.int32))
-    near, known_rows = (tables[0], table) if torch.is_tensor(tables[0]) else (tables[0].host, table.host)
-    torch.cuda.synchronize(pages.device)                                                 # which may still be writing the table
+        tables.append(xp.empty((N, width), device=pages.device, dtype=xp.int32) if there else pages.host((N, width), xp.int32))
+    near, known_rows = (tables[0], table) if xp.is_tensor(tables[0]) else (tables[0].host, table.host)
+    xp.cuda.synchronize(pages.device)                                                 # which may still be writing the table
     for a in range(0, N, step):
         near[a:a + step] = known_rows[a:a + step][:, ranks]
     return tuple(tables)
 
 
-@torch.no_grad()
-def ascend(Y: torch.Tensor, near, k: int, known: int, epochs: int, pages=None) -> torch.Tensor:
+@xp.no_grad()
+def ascend(Y: xp.Tensor, near, k: int, known: int, epochs: int, pages=None) -> xp.Tensor:
     """The map Y after the ascent. near: the nearest rows of every row in the data, those of kept_ranks(k, known); epochs: those of the optimisation before. pages: the main memory
     of a fit that does not fit on the device (see `_stream`); near is then the table of all known neighbours in it."""
-    Y = Y.clone(memory_format=torch.contiguous_format)
+    Y = Y.clone(memory_format=xp.contiguous_format)
     near, around = (near, None) if pages is None else _paged(near, k, known, pages)
     if not _climb(Y, [(_Recall(near, 0, k, known, around=around), Y)], epochs, keep=True):
         return Y
-    mu = Y.mean(0, keepdim=True, dtype=torch.float64).to(Y.dtype) if Y.is_cuda else torch.from_numpy(np.mean(Y.numpy(), axis=0, dtype=np.float64, keepdims=True)).to(Y.dtype)
+    mu = Y.mean(0, keepdim=True, dtype=xp.float64).to(Y.dtype) if Y.is_cuda else xp.from_numpy(np.mean(Y.numpy(), axis=0, dtype=np.float64, keepdims=True)).to(Y.dtype)
     return Y - mu
 
 
-@torch.no_grad()
-def join(Y: torch.Tensor, new: torch.Tensor, near: torch.Tensor, among: torch.Tensor, k: int, epochs: int, copied: torch.Tensor | None = None) -> torch.Tensor:
+@xp.no_grad()
+def join(Y: xp.Tensor, new: xp.Tensor, near: xp.Tensor, among: xp.Tensor, k: int, epochs: int, copied: xp.Tensor | None = None) -> xp.Tensor:
     """The places of the rows `new` that join the finished map Y, whose rows all stay where they are: an ascent like that at the end of a fit.
 
     near: the 4 k nearest rows of every new one in the data, those of Y counted first; among: its k nearest among the new ones alone. Raised is the recall at every
@@ -245,7 +352,7 @@ def join(Y: torch.Tensor, new: torch.Tensor, near: torch.Tensor, among: torch.Te
     before. All sizes of a fit would cost recall to the rows of Y, which do not make room. copied: how far every new row is a copy of its nearest row (see `_place`): so much smaller is the disc in
     which it moves, and a copy stays with its original.
     """
-    n, Y = len(Y), torch.cat([Y, new]).contiguous()
+    n, Y = len(Y), xp.cat([Y, new]).contiguous()
     terms = [_Recall(rows[:, kept_ranks(k, rows.shape[1])[0]], first, k, rows.shape[1], sizes) for rows, first, sizes in ((near, n, (1, round(math.sqrt(k)), k, 4 * k)), (among, 0, (k,)))]
     _climb(Y[n:], [(term, Y if term.first else Y[n:]) for term in terms], epochs, copied)
     return Y[n:].clone()

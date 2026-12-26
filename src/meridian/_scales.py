@@ -5,7 +5,7 @@ similarities of the map under a Cauchy kernel that holds as many rows as they re
 """
 from __future__ import annotations
 
-import torch
+from . import _arrays as xp
 
 
 class CoarseScales:
@@ -20,8 +20,8 @@ class CoarseScales:
         self.use_combine = push.dev.type == "cuda" and not getattr(push, "exact_only", False)
         self.pushes = [] if self.use_combine else [type(push)(push.N, push.dev, grid_size, share=push) for _ in range(links.levels)]
 
-    @torch.no_grad()
-    def __call__(self, Y: torch.Tensor, count: float, out: torch.Tensor) -> None:
+    @xp.no_grad()
+    def __call__(self, Y: xp.Tensor, count: float, out: xp.Tensor) -> None:
         """Gradient into out, for a kernel that holds `count` rows."""
         self.now = self.links.passed(count)
         weights, widths = zip(*self.now)

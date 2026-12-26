@@ -12,7 +12,7 @@ from contextlib import contextmanager
 import math
 
 import numpy as np
-import torch
+from . import _arrays as xp
 
 from ._opt_cuda import _launch_ex
 
@@ -34,6 +34,29 @@ extern "C" __global__ void read_rows(
     double delta = (double)from_half(raw[row*stride+j]) - shift[j];
     result[t] = (float)(delta * factor[0]);
 }
+
+// Lossless half storage only. Sum the original double values, never
+// the narrowed values. Preserve signed zeros and reject every NaN/Inf.
+extern "C" __global__ void pack_exact(const double* x, unsigned short* raw, int* bad, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    bool reject = false;
+    if (i < n) {
+        double value = x[i];
+        unsigned short h;
+        asm("cvt.rn.f16.f64 %0, %1;" : "=h"(h) : "d"(value));
+        raw[i] = h;
+        reject = !isfinite(value) || value != (double)from_half(h);
+    }
+    if (__syncthreads_or(reject) && threadIdx.x == 0) atomicExch(bad, 1);
+}
+
+extern "C" __global__ void squared(const unsigned short* raw, const double* shift,
+                                   double* out, int d, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double z = (double)from_half(raw[i]) - shift[i%d];
+    out[i] = z*z;
+}
 """
 
 
@@ -46,23 +69,33 @@ def _upload(src, dev):
     """Stream CPU rows on the caller's CUDA stream; reuse a tile only after its transfer."""
     n, d = src.shape
     step = _step(d)
-    if n <= step or torch.device(dev).type != "cuda":
+    if n <= step or xp.device(dev).type != "cuda":
         for i in range(0,n,step):
             block = src[i:i+step]
-            t = block if isinstance(block, torch.Tensor) else torch.as_tensor(np.ascontiguousarray(block), device="cpu")
+            t = block if isinstance(block, xp.Tensor) else xp.as_tensor(np.ascontiguousarray(block), device="cpu")
             yield i, t.to(dev)
         return
-    stream = torch.cuda.current_stream(dev)
+    from ._stream import HostMemoryShortage
+    stream = xp.cuda.current_stream(dev)
     slots = [None, None]
-    events = [torch.cuda.Event(), torch.cuda.Event()]
+    stage = True
+    events = [xp.cuda.Event(), xp.cuda.Event()]
     for t, i in enumerate(range(0,n,step)):
         block = src[i:i+step]
-        host = block if isinstance(block, torch.Tensor) else torch.as_tensor(np.ascontiguousarray(block), device="cpu")
+        host = block if isinstance(block, xp.Tensor) else xp.as_tensor(np.ascontiguousarray(block), device="cpu")
         j = t % len(slots)
-        if slots[j] is None:
-            slots[j] = torch.empty((step,d), dtype=host.dtype, device="cpu", pin_memory=True)
-        else:
+        if stage and slots[j] is None:
+            try:
+                slots[j] = xp.empty((step,d), dtype=host.dtype, device="cpu", pin_memory=True)
+            except HostMemoryShortage:
+                # The input is still available. Direct synchronous copies
+                # need neither an extra host tile nor a registration.
+                stage = False
+        elif stage:
             events[j].synchronize()
+        if not stage:
+            yield i, host.to(dev)
+            continue
         tile = slots[j][:len(host)]
         tile.copy_(host)
         data = tile.to(dev, non_blocking=True)
@@ -76,7 +109,7 @@ class AffineRows:
     def __init__(self, raw, shift, scale, index=None):
         self.raw, self.shift, self.scale, self.index = raw, shift, scale, index
         self.factor = shift.new_tensor(1.0 / scale)
-        self.device, self.dtype = raw.device, torch.float32
+        self.device, self.dtype = raw.device, xp.float32
         self.shape = (len(index) if index is not None else len(raw), len(shift))
 
     def __len__(self):
@@ -92,10 +125,10 @@ class AffineRows:
         if self.index is not None:
             order = self.index[order]
         n, d = self.shape
-        dst = torch.empty((n, d), dtype=self.raw.dtype, device=self.device)
+        dst = xp.empty((n, d), dtype=self.raw.dtype, device=self.device)
         for a in range(0, n, _step(d)):
             idx = order[a:a + _step(d)]
-            torch.index_select(self.raw, 0, idx, out=dst[a:a + len(idx)])
+            xp.index_select(self.raw, 0, idx, out=dst[a:a + len(idx)])
         self.raw, self.index = dst, None
 
     def __getitem__(self, index):
@@ -112,7 +145,7 @@ class AffineRows:
             index = index.reshape(-1).long().contiguous()
             n = len(index)
         d = self.shape[1]
-        out = torch.empty((n, d), dtype=self.dtype, device=self.device)
+        out = xp.empty((n, d), dtype=self.dtype, device=self.device)
         if n and not _launch_ex(_READ, b"read_rows", (self.raw, index, self.shift, self.factor, out),
                                 (d, n, off, self.raw.shape[1]), (n*d + 255) // 256, 256):
             raise RuntimeError("CUDA kernel launch failed")
@@ -128,11 +161,14 @@ class AffineRows:
 
     def cpu(self):
         """Materialize normalized float32 rows on CPU in bounded chunks."""
+        if not self.raw.is_cuda:
+            rows = np.arange(len(self.raw)) if self.index is None else self.index.numpy()
+            return _materialize(self.raw.numpy(), rows, self.shift, self.scale)
         n, d = self.shape
-        out = torch.empty((n, d), dtype=torch.float32, device="cpu")
+        out = xp.empty((n, d), dtype=xp.float32, device="cpu")
         step = _step(d)
         for a in range(0, n, step):
-            out[a:a + step].copy_(self[a:a + step].to("cpu"))
+            out[a:a + step].copy_(self[a:a + step])
         return out
 
     def float(self):
@@ -141,8 +177,8 @@ class AffineRows:
     def to(self, device):
         if self.index is not None:
             raise ValueError("Expected physically ordered rows")
-        if self.raw.device.type == "cpu" and torch.device(device).type == "cuda":
-            raw = torch.empty_like(self.raw, device=device)
+        if self.raw.device.type == "cpu" and xp.device(device).type == "cuda":
+            raw = xp.empty_like(self.raw, device=device)
             for i, tile in _upload(self.raw, device):
                 raw[i:i+len(tile)].copy_(tile)
         else:
@@ -151,29 +187,36 @@ class AffineRows:
 
 
 def _materialize(source, rows, shift, scale):
-    # Packing proved every raw value round-trips through half. Stream directly
-    # into the float32 reference without holding a duplicate float16 host copy.
+    """Expose a single float32 reference in the caller's array backend."""
+    return xp.from_numpy(_expand(source, rows, shift.numpy(), scale))
+
+
+def _expand(source, rows, shift, scale, reference=None):
+    """Write normalized reference rows in their physical list order.
+
+    The input already passed the lossless packing check. Use the very
+    same double shift and reciprocal as the device and round only at
+    the destination. No device or array context escapes to this worker.
+    """
     n, d = len(rows), len(shift)
-    reference = torch.empty((n, d), dtype=torch.float32, device="cpu")
-    step = max(1, (1 << 22) // max(d, 1))
+    if reference is None:
+        reference = np.empty((n, d), dtype=np.float32)
+    step = max(1, (1 << 20) // max(8 * d, 1))  # a MiB of double workspace
     factor = 1.0 / scale
     for a in range(0, n, step):
         i = rows[a:a + step]
-        block = torch.as_tensor(np.ascontiguousarray(source[i]), device="cpu").double()
-        reference[a:a + len(i)].copy_(block.sub_(shift).mul_(factor))
+        delta = np.subtract(source[i], shift, dtype=np.float64)
+        np.multiply(delta, factor, out=reference[a:a + len(i)])
     return reference
 
 
 def upload_packed(source, rows, shift, scale, dev):
-    """Stream packed float16 rows directly from host source to GPU without a host copy."""
-    n, d = len(rows), len(shift)
-    raw = torch.empty((n, d), dtype=torch.float16, device=dev)
-    step = _step(d)
-    for a in range(0, n, step):
-        i = rows[a:a + step]
-        host = torch.as_tensor(np.ascontiguousarray(source[i]), device="cpu")
-        raw[a:a + len(i)].copy_(host.to(dev, dtype=torch.float16))
-    return AffineRows(raw, shift.to(dev), scale)
+    """Upload sequentially; gather original rows on demand in each chart."""
+    raw = xp.empty(source.shape, dtype=xp.float16, device=dev)
+    for a, block in _upload(source, dev):
+        raw[a:a + len(block)].copy_(block)
+    return AffineRows(raw, xp.as_tensor(shift, device=dev), scale,
+                      xp.as_tensor(rows, device=dev, dtype=xp.int64))
 
 
 @contextmanager
@@ -186,41 +229,51 @@ def materialize(saved):
     if not isinstance(saved, tuple):
         yield None
         return
+    # Allocate on the calling thread: the same heap can reuse these
+    # pages after deletion, including when reading a saved reference.
+    source, rows, shift, scale = saved
+    reference = np.empty((len(rows), len(shift)), dtype=np.float32)
     with ThreadPoolExecutor(max_workers=1) as worker:
-        yield worker.submit(_materialize, *saved)
+        yield worker.submit(_expand, source, rows, shift, scale, reference)
 
 
 def pack_rows(X, dev):
-    """Use compact rows only if all values and the final normalization agree exactly."""
+    """Use compact rows only when the half representation and normalization are exact."""
     n, d = X.shape
     step = _step(d)
-    total = torch.zeros(d, device=dev, dtype=torch.float64)
+    total = xp.zeros(d, device=dev, dtype=xp.float64)
+    bad = xp.zeros((), device=dev, dtype=xp.int32)
     raw = None
     for a, block in _upload(X, dev):
-        x = block.double()
-        h = x.half()
-        exact = (x.isfinite() & (x == h)).all()
+        x = block.double().contiguous()
+        h = xp.empty_like(x, dtype=xp.float16) if raw is None else raw[a:a+len(x)]
+        if not _launch_ex(_READ, b"pack_exact", (x, h, bad), (x.numel(),), (x.numel()+255)//256, 256):
+            raise RuntimeError("CUDA kernel launch failed")
         if raw is None:
-            if not bool(exact):
+            if bool(bad):
                 return None
-            valid = exact
-            raw = torch.empty((n, d), device=dev, dtype=torch.float16)
-        else:
-            valid.logical_and_(exact)
-        raw[a:a+len(x)].copy_(h)
+            raw = xp.empty((n, d), device=dev, dtype=xp.float16)
+            raw[:len(x)].copy_(h)
         total.add_(x.sum(0))
-    if not bool(valid):
+    if bool(bad):
         return None
     del block, x, h
     shift = total / float(n)
-    ss = torch.zeros((), device=dev, dtype=torch.float64)
+    ss = xp.zeros((), device=dev, dtype=xp.float64)
     for a in range(0, n, step):
-        delta = raw[a:a + step].double() - shift
-        ss.add_((delta * delta).sum())
+        tile = raw[a:a+step]
+        z = xp.empty_like(tile, dtype=xp.float64)
+        if not _launch_ex(_READ, b"squared", (tile, shift, z), (d, z.numel()), (z.numel()+255)//256, 256):
+            raise RuntimeError("CUDA kernel launch failed")
+        ss.add_(z.sum())
     scale = math.sqrt(max(float(ss) / (n * d), 0.0)) or 1.0
-    # Some backends divide by a scalar through a precomputed reciprocal. Require
-    # agreement at the float32 output even on values at a rounding boundary.
-    for a in range(0, n, step):
-        delta = raw[a:a + step].double() - shift
-        valid.logical_and_(((delta / scale).float() == (delta * (1.0 / scale)).float()).all())
-    return AffineRows(raw, shift, scale) if bool(valid) else None
+    # The native array division by a host scalar is multiplication by
+    # exactly this Python reciprocal. Require agreement on other backends.
+    if not xp.native():
+        valid = bad == 0
+        for a in range(0, n, step):
+            delta = raw[a:a + step].double() - shift
+            valid.logical_and_(((delta / scale).float() == (delta * (1.0 / scale)).float()).all())
+        if not bool(valid):
+            return None
+    return AffineRows(raw, shift, scale)

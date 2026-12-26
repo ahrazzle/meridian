@@ -14,16 +14,15 @@ from __future__ import annotations
 
 import math
 import numpy as np
-import torch
+from . import _arrays as xp
 
 
-def _dsum(t: torch.Tensor) -> torch.Tensor:
+def _dsum(t: xp.Tensor) -> xp.Tensor:
     if t.is_cuda:
         return t.sum()
     from ._cpu import det_sum
     return det_sum(t)
-from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import connected_components
+
 
 _EXACT_SORT_LIMIT = 1 << 20   # exact float64 stable sort for <= 1,048,576 entries
 _HIST_BINS = 1 << 22          # streamed log1p-warped float64 weighted histogram CDF (32 MiB)
@@ -35,10 +34,10 @@ _MAX_BLEND_DEPTHS = 4         # cap simultaneous active spectral-blend depth buf
 _SOFT_SPEC_SCALE_MULT = 1.0   # multiplier on derived single-edge conductance c = 1 / (k_knn * |C|)
 
 
-def _normalize_b_rows(B_vals: torch.Tensor) -> torch.Tensor:
+def _normalize_b_rows(B_vals: xp.Tensor) -> xp.Tensor:
     b = B_vals.double()
     rs = b.sum(dim=1, keepdim=True)
-    return torch.where(rs > 0.0, b / torch.where(rs > 0.0, rs, torch.ones_like(rs)), torch.zeros_like(b))
+    return xp.where(rs > 0.0, b / xp.where(rs > 0.0, rs, xp.ones_like(rs)), xp.zeros_like(b))
 
 
 def _moment_basis(X_t, lm_idx, B_vals, L):
@@ -48,35 +47,35 @@ def _moment_basis(X_t, lm_idx, B_vals, L):
     W = B_n * (1.0 / float(N))
     idx_l = lm_idx.long()
     flat = idx_l.reshape(-1)
-    q = torch.zeros((L,), device=dev, dtype=torch.float64)
+    q = xp.zeros((L,), device=dev, dtype=xp.float64)
     q.index_add_(0, flat, W.reshape(-1))
-    valid = torch.where(W > 0.0, torch.arange(N, device=dev, dtype=torch.long).unsqueeze(1), N)
-    piv = torch.full((L,), N, device=dev, dtype=torch.long)
+    valid = xp.where(W > 0.0, xp.arange(N, device=dev, dtype=xp.long).unsqueeze(1), N)
+    piv = xp.full((L,), N, device=dev, dtype=xp.long)
     piv.scatter_reduce_(0, flat, valid.reshape(-1), "amin")
-    piv = torch.where(piv < N, piv, torch.zeros_like(piv))
+    piv = xp.where(piv < N, piv, xp.zeros_like(piv))
     z0 = X_t.index_select(0, piv).double()
     return idx_l, W, q, z0
 
 
-@torch.no_grad()
+@xp.no_grad()
 def compute_patch_moments_x(
-    X_t: torch.Tensor,
-    lm_idx: torch.Tensor,
-    B_vals: torch.Tensor,
+    X_t: xp.Tensor,
+    lm_idx: xp.Tensor,
+    B_vals: xp.Tensor,
     L: int,
     chunk: int = _TILE_ROWS,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[xp.Tensor, xp.Tensor, xp.Tensor]:
     """Pivot-centered (cancellation-free) float64 unweighted patch moments (z, v, q)."""
     N, D = int(X_t.shape[0]), int(X_t.shape[1])
     dev = X_t.device
     if N == 0 or L == 0:
         return (
-            torch.zeros((L, D), device=dev, dtype=torch.float64),
-            torch.zeros((L,), device=dev, dtype=torch.float64),
-            torch.zeros((L,), device=dev, dtype=torch.float64),
+            xp.zeros((L, D), device=dev, dtype=xp.float64),
+            xp.zeros((L,), device=dev, dtype=xp.float64),
+            xp.zeros((L,), device=dev, dtype=xp.float64),
         )
     idx_l, W, q, z0 = _moment_basis(X_t, lm_idx, B_vals, L)
-    d_sum = torch.zeros((L, D), device=dev, dtype=torch.float64)
+    d_sum = xp.zeros((L, D), device=dev, dtype=xp.float64)
     K = int(idx_l.shape[1])
     for a in range(0, N, chunk):
         b = min(a + chunk, N)
@@ -86,9 +85,9 @@ def compute_patch_moments_x(
         for k in range(K):
             ik = ib[:, k]
             d_sum.index_add_(0, ik, wb[:, k : k + 1] * (xb - z0.index_select(0, ik)))
-    q_safe = torch.where(q > 0.0, q, torch.ones_like(q))
+    q_safe = xp.where(q > 0.0, q, xp.ones_like(q))
     z = z0 + d_sum / q_safe.unsqueeze(1)
-    v_sum = torch.zeros((L,), device=dev, dtype=torch.float64)
+    v_sum = xp.zeros((L,), device=dev, dtype=xp.float64)
     for a in range(0, N, chunk):
         b = min(a + chunk, N)
         xb = X_t[a:b].double()
@@ -101,14 +100,14 @@ def compute_patch_moments_x(
     return z, v, q
 
 
-@torch.no_grad()
+@xp.no_grad()
 def _streamed_hist_stats(
-    buf_col: torch.Tensor,
-    p_row: torch.Tensor,
-    q_lm: torch.Tensor,
+    buf_col: xp.Tensor,
+    p_row: xp.Tensor,
+    q_lm: xp.Tensor,
     c_id: int | None,
-    comp_pt: torch.Tensor | None,
-    comp_lm: torch.Tensor | None,
+    comp_pt: xp.Tensor | None,
+    comp_lm: xp.Tensor | None,
     n_bins: int = _HIST_BINS,
     chunk: int = _TILE_ROWS,
 ) -> dict | None:
@@ -123,7 +122,7 @@ def _streamed_hist_stats(
     s_w = 0.0
     n_chunks = max(1, (N + chunk - 1) // chunk)
     per_chunk = max(1, 131072 // n_chunks)
-    samples: list[torch.Tensor] = []
+    samples: list[xp.Tensor] = []
     for a in range(0, N, chunk):
         b = min(a + chunk, N)
         tile = buf_col[:, a:b].T
@@ -147,10 +146,10 @@ def _streamed_hist_stats(
         return None
     mu_r = s_raw / s_w
     sd_r = math.sqrt(max(s_raw2 / s_w - mu_r * mu_r, 0.0))
-    sc_val = max(float(torch.median(torch.cat(samples)).item()) - xmin, 1e-12)
+    sc_val = max(float(xp.median(xp.cat(samples)).item()) - xmin, 1e-12)
     umax = math.log1p((xmax - xmin) / sc_val)
     inv_u = float(n_bins - 1) / max(umax, 1e-12)
-    hist = torch.zeros((n_bins,), device=dev, dtype=torch.float64)
+    hist = xp.zeros((n_bins,), device=dev, dtype=xp.float64)
     for a in range(0, N, chunk):
         b = min(a + chunk, N)
         tile = buf_col[:, a:b].T
@@ -160,11 +159,11 @@ def _streamed_hist_stats(
             mk = q_ok.unsqueeze(0).expand_as(tile)
         if not bool(mk.any().item()):
             continue
-        u = torch.log1p((tile[mk].double() - xmin).clamp_min(0.0) / sc_val)
+        u = xp.log1p((tile[mk].double() - xmin).clamp_min(0.0) / sc_val)
         bi = (u * inv_u).floor().long().clamp(0, n_bins - 1)
         wt = (p_row[a:b].unsqueeze(1) * q_lm.unsqueeze(0))[mk]
         hist.scatter_add_(0, bi, wt)
-    cdf = (torch.cumsum(hist, dim=0) - 0.5 * hist) / s_w
+    cdf = (xp.cumsum(hist, dim=0) - 0.5 * hist) / s_w
     mu_m = float(_dsum(hist * cdf).item()) / s_w
     sd_m = math.sqrt(max(float(_dsum(hist * (cdf - mu_m).square()).item()) / s_w, 0.0))
     return {
@@ -173,39 +172,39 @@ def _streamed_hist_stats(
     }
 
 
-@torch.no_grad()
+@xp.no_grad()
 def _build_single_target(
-    X_t: torch.Tensor,
-    D_init: torch.Tensor | None,
-    alpha_pt: torch.Tensor | None,
+    X_t: xp.Tensor,
+    D_init: xp.Tensor | None,
+    alpha_pt: xp.Tensor | None,
     w_iso: float,
-    lm_idx: torch.Tensor,
-    B_vals: torch.Tensor,
+    lm_idx: xp.Tensor,
+    B_vals: xp.Tensor,
     L: int,
-    z_x: torch.Tensor,
-    v_x: torch.Tensor,
-    q_base: torch.Tensor,
-    comp_pt: torch.Tensor | None = None,
-    comp_lm: torch.Tensor | None = None,
+    z_x: xp.Tensor,
+    v_x: xp.Tensor,
+    q_base: xp.Tensor,
+    comp_pt: xp.Tensor | None = None,
+    comp_lm: xp.Tensor | None = None,
     t_var: float = 1.0,
     col_major: bool = True,
     chunk: int = _TILE_ROWS,
-    d_star_col: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    d_star_col: xp.Tensor | None = None,
+) -> tuple[xp.Tensor, xp.Tensor, xp.Tensor]:
     """Build float32 rank-blended standardized target T (shape (L, N) if col_major else (N, L))."""
     N = int(X_t.shape[0])
     dev = X_t.device
     idx_l = lm_idx.long()
     B_n = _normalize_b_rows(B_vals)
-    p64 = torch.full((N,), 1.0 / float(max(N, 1)), device=dev, dtype=torch.float64)
+    p64 = xp.full((N,), 1.0 / float(max(N, 1)), device=dev, dtype=xp.float64)
     q_use = q_base / _dsum(q_base).clamp_min(1e-30)
 
     has_geo = alpha_pt is not None and D_init is not None
-    d2_pt: torch.Tensor | None = None
-    a_cond: torch.Tensor | None = None
+    d2_pt: xp.Tensor | None = None
+    a_cond: xp.Tensor | None = None
     if has_geo and alpha_pt is not None and D_init is not None:
-        q_safe = torch.where(q_base > 0.0, q_base, torch.ones_like(q_base))
-        P_post = torch.zeros((L * L,), device=dev, dtype=torch.float64)
+        q_safe = xp.where(q_base > 0.0, q_base, xp.ones_like(q_base))
+        P_post = xp.zeros((L * L,), device=dev, dtype=xp.float64)
         inv_n = 1.0 / float(N)
         for a in range(0, N, chunk):
             b = min(a + chunk, N)
@@ -215,7 +214,7 @@ def _build_single_target(
             P_post.index_add_(0, iv, (bb.unsqueeze(2) * bb.unsqueeze(1) * inv_n).reshape(-1))
         P_post = P_post.view(L, L) / q_safe.unsqueeze(1)
         d2_pt = (D_init.double().square() @ P_post.T).contiguous()
-        a_cond = torch.zeros((L,), device=dev, dtype=torch.float64)
+        a_cond = xp.zeros((L,), device=dev, dtype=xp.float64)
         a_cond.index_add_(0, idx_l.reshape(-1), (B_n * inv_n * alpha_pt.double().unsqueeze(1)).reshape(-1))
         a_cond = a_cond / q_safe
 
@@ -223,7 +222,7 @@ def _build_single_target(
     if d_star_col is not None:
         buf_col = d_star_col
     else:
-        buf_col = torch.empty((L, N), device=dev, dtype=torch.float32)
+        buf_col = xp.empty((L, N), device=dev, dtype=xp.float32)
         z_f = z_x.float()
         v_f = (v_x * float(t_var)).float()
         small = (N * L) <= _EXACT_SORT_LIMIT
@@ -236,7 +235,7 @@ def _build_single_target(
             b = min(a + chunk, N)
             xb = X_t[a:b]
             if small:
-                A = torch.cdist(xb.double(), z_x, compute_mode="donot_use_mm_for_euclid_dist")
+                A = xp.cdist(xb.double(), z_x, compute_mode="donot_use_mm_for_euclid_dist")
                 A = A.square().add_(v_x * float(t_var)).clamp_min(0.0).sqrt()
             else:
                 xc = xb.float() - mu_0
@@ -248,7 +247,7 @@ def _build_single_target(
                     ac = xc @ z_c.T
                 A = (x2 + z2_v.unsqueeze(0) - 2.0 * ac).clamp_min(0.0).sqrt()
             if has_geo and d2_pt is not None and a_cond is not None and alpha_pt is not None:
-                G = torch.zeros((b - a, L), device=dev, dtype=torch.float64)
+                G = xp.zeros((b - a, L), device=dev, dtype=xp.float64)
                 ib = idx_l[a:b]
                 bb = B_n[a:b]
                 for k in range(K):
@@ -293,7 +292,7 @@ def _build_single_target(
                 v = v_all.index_select(0, idx_v)
                 w = (p_n.unsqueeze(1) * q_n.unsqueeze(0)).reshape(-1).index_select(0, idx_v)
                 h_t = _tile_h(0, N)
-                hv = h_t.reshape(-1).index_select(0, idx_v) if isinstance(h_t, torch.Tensor) else h_t
+                hv = h_t.reshape(-1).index_select(0, idx_v) if isinstance(h_t, xp.Tensor) else h_t
             else:
                 rows_c = (comp_pt == c_id).nonzero(as_tuple=False).reshape(-1)
                 cols_c = ((comp_lm == c_id) & (q_n > 0.0)).nonzero(as_tuple=False).reshape(-1)
@@ -307,27 +306,27 @@ def _build_single_target(
                     hv = 1.0 - float(w_iso)
             wt_sum = _dsum(w)
             if float(wt_sum.item()) <= 0.0:
-                bl = torch.zeros_like(v)
+                bl = xp.zeros_like(v)
             else:
                 vs, order = v.sort(stable=True)
                 ws = w.index_select(0, order)
-                cs = torch.cat([ws.new_zeros(1), ws.cumsum(dim=0)])
-                lo = torch.searchsorted(vs, vs)
-                hi = torch.searchsorted(vs, vs, right=True)
+                cs = xp.cat([ws.new_zeros(1), ws.cumsum(dim=0)])
+                lo = xp.searchsorted(vs, vs)
+                hi = xp.searchsorted(vs, vs, right=True)
                 u = (cs.index_select(0, lo) + cs.index_select(0, hi)) / (2.0 * cs[-1])
-                rk = torch.empty_like(u)
+                rk = xp.empty_like(u)
                 rk.scatter_(0, order, u)
                 wn = w / wt_sum
                 raw = v.clamp_min(0.0).sqrt()
 
-                def _zs(x: torch.Tensor) -> torch.Tensor:
+                def _zs(x: xp.Tensor) -> xp.Tensor:
                     mu = _dsum(wn * x)
-                    sd = torch.sqrt(_dsum(wn * (x - mu).square()).clamp_min(0.0))
-                    return (x - mu) / sd if float(sd.item()) > 0.0 else torch.zeros_like(x)
+                    sd = xp.sqrt(_dsum(wn * (x - mu).square()).clamp_min(0.0))
+                    return (x - mu) / sd if float(sd.item()) > 0.0 else xp.zeros_like(x)
 
                 bl = _zs((1.0 - hv) * _zs(raw) + hv * _zs(rk))
             if c_id is None:
-                out_f = torch.zeros((N * L,), device=dev, dtype=torch.float32)
+                out_f = xp.zeros((N * L,), device=dev, dtype=xp.float32)
                 out_f.index_copy_(0, idx_v, bl.float())
                 buf_col.copy_(out_f.view(N, L).T)
             else:
@@ -345,7 +344,7 @@ def _build_single_target(
                 for a in range(0, N, chunk):
                     b = min(a + chunk, N)
                     mk_t = ((comp_pt[a:b] == c_id).unsqueeze(1) & mc_l_z.unsqueeze(0)).T
-                    buf_col[:, a:b] = torch.where(mk_t, torch.zeros_like(buf_col[:, a:b]), buf_col[:, a:b])
+                    buf_col[:, a:b] = xp.where(mk_t, xp.zeros_like(buf_col[:, a:b]), buf_col[:, a:b])
             return
         q_ok = q_n > 0.0
         mc_l = (comp_lm == c_id) if (c_id is not None and comp_lm is not None) else None
@@ -362,13 +361,13 @@ def _build_single_target(
                 if c_id is None:
                     buf_col[:, a:b].zero_()
                 continue
-            zr = (tile.clamp_min(0.0).sqrt() - st["mu_r"]) / st["sd_r"] if st["sd_r"] > 0.0 else torch.zeros_like(tile)
-            u = torch.log1p((tile - st["xmin"]).clamp_min(0.0) / st["sc"])
+            zr = (tile.clamp_min(0.0).sqrt() - st["mu_r"]) / st["sd_r"] if st["sd_r"] > 0.0 else xp.zeros_like(tile)
+            u = xp.log1p((tile - st["xmin"]).clamp_min(0.0) / st["sc"])
             bi = (u * st["inv_u"]).floor().long().clamp(0, st["n_bins"] - 1)
             zm = (
                 (st["cdf"].index_select(0, bi.reshape(-1)).view_as(tile) - st["mu_m"]) / st["sd_m"]
                 if st["sd_m"] > 0.0
-                else torch.zeros_like(tile)
+                else xp.zeros_like(tile)
             )
             hv = _tile_h(a, b)
             bl = (1.0 - hv) * zr + hv * zm
@@ -376,32 +375,32 @@ def _build_single_target(
             s_b += float(_dsum(wt * bl).item())
             s_b2 += float(_dsum(wt * bl.square()).item())
             if c_id is None:
-                buf_col[:, a:b] = torch.where(mk, bl, torch.zeros_like(bl)).float().T
+                buf_col[:, a:b] = xp.where(mk, bl, xp.zeros_like(bl)).float().T
             else:
-                buf_col[:, a:b] = torch.where(mk.T, bl.float().T, buf_col[:, a:b])
+                buf_col[:, a:b] = xp.where(mk.T, bl.float().T, buf_col[:, a:b])
         mu_b = s_b / st["s_w"]
         sd_b = math.sqrt(max(s_b2 / st["s_w"] - mu_b * mu_b, 0.0))
         for a in range(0, N, chunk):
             b = min(a + chunk, N)
             if c_id is None:
                 if sd_b > 0.0:
-                    buf_col[:, a:b] = torch.where(q_ok.unsqueeze(1), (buf_col[:, a:b] - mu_b) / sd_b, torch.zeros_like(buf_col[:, a:b]))
+                    buf_col[:, a:b] = xp.where(q_ok.unsqueeze(1), (buf_col[:, a:b] - mu_b) / sd_b, xp.zeros_like(buf_col[:, a:b]))
                 else:
                     buf_col[:, a:b].zero_()
             elif comp_pt is not None and mc_l is not None:
                 mk_t = ((comp_pt[a:b] == c_id).unsqueeze(1) & (mc_l & q_ok).unsqueeze(0)).T
                 if sd_b > 0.0:
-                    buf_col[:, a:b] = torch.where(mk_t, (buf_col[:, a:b] - mu_b) / sd_b, buf_col[:, a:b])
+                    buf_col[:, a:b] = xp.where(mk_t, (buf_col[:, a:b] - mu_b) / sd_b, buf_col[:, a:b])
                 else:
-                    buf_col[:, a:b] = torch.where(mk_t, torch.zeros_like(buf_col[:, a:b]), buf_col[:, a:b])
+                    buf_col[:, a:b] = xp.where(mk_t, xp.zeros_like(buf_col[:, a:b]), buf_col[:, a:b])
 
     if comp_pt is None or comp_lm is None:
         _norm_block(None)
     else:
         # Vectorized single-pass multi-component normalization when all active (row, col) pairs fit in _EXACT_SORT_LIMIT
         q_ok_all = q_n > 0.0
-        pt_cnt = torch.bincount(comp_pt.clamp_min(-1).long() + 1, minlength=n_comp + 1)[1:]
-        lm_cnt = torch.bincount(torch.where(q_ok_all, comp_lm, torch.full_like(comp_lm, -1)).clamp_min(-1).long() + 1, minlength=n_comp + 1)[1:]
+        pt_cnt = xp.bincount(comp_pt.clamp_min(-1).long() + 1, minlength=n_comp + 1)[1:]
+        lm_cnt = xp.bincount(xp.where(q_ok_all, comp_lm, xp.full_like(comp_lm, -1)).clamp_min(-1).long() + 1, minlength=n_comp + 1)[1:]
         ent_c = (pt_cnt * lm_cnt).cpu().numpy()
         small_cs = [c for c in range(n_comp) if 0 < int(ent_c[c]) <= _EXACT_SORT_LIMIT]
         large_cs = [c for c in range(n_comp) if int(ent_c[c]) > _EXACT_SORT_LIMIT]
@@ -416,9 +415,9 @@ def _build_single_target(
                 rr = np.repeat(rc, len(lc)); cc = np.tile(lc, len(rc))
                 r_parts.append(rr); c_parts.append(cc); cid_parts.append(np.full(len(rr), c, dtype=np.int64))
             if r_parts:
-                r_t = torch.as_tensor(np.concatenate(r_parts), device=dev, dtype=torch.long)
-                c_t = torch.as_tensor(np.concatenate(c_parts), device=dev, dtype=torch.long)
-                g_t = torch.as_tensor(np.concatenate(cid_parts), device=dev, dtype=torch.long)
+                r_t = xp.as_tensor(np.concatenate(r_parts), device=dev, dtype=xp.long)
+                c_t = xp.as_tensor(np.concatenate(c_parts), device=dev, dtype=xp.long)
+                g_t = xp.as_tensor(np.concatenate(cid_parts), device=dev, dtype=xp.long)
                 v = buf_col[c_t, r_t].double()
                 w = p_n.index_select(0, r_t) * q_n.index_select(0, c_t)
                 if has_geo and a_cond is not None and alpha_pt is not None:
@@ -433,44 +432,44 @@ def _build_single_target(
                 order = o1.index_select(0, o2)
                 gs = g_t.index_select(0, order); vs = v.index_select(0, order); ws = w.index_select(0, order)
                 # Component boundaries & within-component weighted midranks
-                cnt_g = torch.bincount(gs, minlength=n_comp)
-                off_g = torch.cat([cnt_g.new_zeros(1), cnt_g.cumsum(dim=0)])
-                w_tot_g = torch.zeros((n_comp,), device=dev, dtype=torch.float64)
+                cnt_g = xp.bincount(gs, minlength=n_comp)
+                off_g = xp.cat([cnt_g.new_zeros(1), cnt_g.cumsum(dim=0)])
+                w_tot_g = xp.zeros((n_comp,), device=dev, dtype=xp.float64)
                 w_tot_g.scatter_add_(0, gs, ws)
-                cs_all = torch.cat([ws.new_zeros(1), ws.cumsum(dim=0)])
+                cs_all = xp.cat([ws.new_zeros(1), ws.cumsum(dim=0)])
                 base_w = cs_all.index_select(0, off_g.index_select(0, gs))
                 # Exact tie bounds within each component via run-start/run-end flags!
                 M_act = int(vs.numel())
-                same_prev = torch.zeros((M_act,), device=dev, dtype=torch.bool)
+                same_prev = xp.zeros((M_act,), device=dev, dtype=xp.bool)
                 if M_act > 1:
                     same_prev[1:] = (gs[1:] == gs[:-1]) & (vs[1:] == vs[:-1])
-                idx_seq = torch.arange(M_act, device=dev, dtype=torch.long)
-                lo = torch.cummax(torch.where(same_prev, torch.zeros_like(idx_seq), idx_seq), dim=0).values
-                same_next = torch.zeros((M_act,), device=dev, dtype=torch.bool)
+                idx_seq = xp.arange(M_act, device=dev, dtype=xp.long)
+                lo = xp.run_starts(xp.where(same_prev, xp.zeros_like(idx_seq), idx_seq))
+                same_next = xp.zeros((M_act,), device=dev, dtype=xp.bool)
                 if M_act > 1:
                     same_next[:-1] = same_prev[1:]
-                hi_rev = torch.cummax(torch.where(same_next.flip(0), torch.zeros_like(idx_seq), idx_seq), dim=0).values
+                hi_rev = xp.run_starts(xp.where(same_next.flip(0), xp.zeros_like(idx_seq), idx_seq))
                 hi = ((M_act - 1) - hi_rev.flip(0)) + 1
                 denom_g = (2.0 * w_tot_g.index_select(0, gs)).clamp_min(1e-30)
                 u = ((cs_all.index_select(0, lo) - base_w) + (cs_all.index_select(0, hi) - base_w)) / denom_g
-                u = torch.where(w_tot_g.index_select(0, gs) > 0.0, u, torch.zeros_like(u))
-                rk = torch.empty_like(u); rk.scatter_(0, order, u)
+                u = xp.where(w_tot_g.index_select(0, gs) > 0.0, u, xp.zeros_like(u))
+                rk = xp.empty_like(u); rk.scatter_(0, order, u)
                 wn = w / w_tot_g.index_select(0, g_t).clamp_min(1e-30)
-                wn = torch.where(w_tot_g.index_select(0, g_t) > 0.0, wn, torch.zeros_like(wn))
+                wn = xp.where(w_tot_g.index_select(0, g_t) > 0.0, wn, xp.zeros_like(wn))
                 raw = v.clamp_min(0.0).sqrt()
 
-                def _zs_g(x: torch.Tensor) -> torch.Tensor:
-                    mu_g = torch.zeros((n_comp,), device=dev, dtype=torch.float64)
+                def _zs_g(x: xp.Tensor) -> xp.Tensor:
+                    mu_g = xp.zeros((n_comp,), device=dev, dtype=xp.float64)
                     mu_g.scatter_add_(0, g_t, wn * x)
                     dx = x - mu_g.index_select(0, g_t)
-                    v_g = torch.zeros((n_comp,), device=dev, dtype=torch.float64)
+                    v_g = xp.zeros((n_comp,), device=dev, dtype=xp.float64)
                     v_g.scatter_add_(0, g_t, wn * dx * dx)
                     ok_g = (v_g > 1e-24 * mu_g.square().clamp_min(1.0)).index_select(0, g_t)
                     sd_g = v_g.clamp_min(0.0).sqrt().index_select(0, g_t)
-                    return torch.where(ok_g, dx / sd_g.clamp_min(1e-30), torch.zeros_like(dx))
+                    return xp.where(ok_g, dx / sd_g.clamp_min(1e-30), xp.zeros_like(dx))
 
                 bl = _zs_g((1.0 - hv) * _zs_g(raw) + hv * _zs_g(rk))
-                bl = torch.where(w_tot_g.index_select(0, g_t) > 0.0, bl, torch.zeros_like(bl))
+                bl = xp.where(w_tot_g.index_select(0, g_t) > 0.0, bl, xp.zeros_like(bl))
                 buf_col[c_t, r_t] = bl.float()
             for c in large_cs:
                 _norm_block(c)
@@ -480,20 +479,20 @@ def _build_single_target(
         for a in range(0, N, chunk):
             b = min(a + chunk, N)
             mk_t = ((comp_pt[a:b].unsqueeze(1) >= 0) & (comp_pt[a:b].unsqueeze(1) == comp_lm.unsqueeze(0)) & (q_n > 0.0).unsqueeze(0)).T
-            buf_col[:, a:b] = torch.where(mk_t, buf_col[:, a:b], torch.zeros_like(buf_col[:, a:b]))
+            buf_col[:, a:b] = xp.where(mk_t, buf_col[:, a:b], xp.zeros_like(buf_col[:, a:b]))
 
     out_t = buf_col if col_major else buf_col.T.contiguous()
     return out_t, p_n.float().contiguous(), q_n.float().contiguous()
 
 
-@torch.no_grad()
+@xp.no_grad()
 def _fiedler_cheeger_split(Wa: np.ndarray, da: np.ndarray, *, det: bool = False) -> tuple[float, np.ndarray, np.ndarray]:
     """Return (lam2, left_idx, right_idx) of minimum-Cheeger-conductance Fiedler split."""
     inv_sd = 1.0 / np.sqrt(da)
     Lsym = np.eye(len(da), dtype=np.float64) - (inv_sd[:, None] * Wa) * inv_sd[None, :]
     if det:
         from ._cpu import det_eigh
-        ev_t, evec_t = det_eigh(torch.as_tensor(Lsym, dtype=torch.float64))
+        ev_t, evec_t = det_eigh(xp.as_tensor(Lsym, dtype=xp.float64))
         lam2 = max(0.0, float(ev_t[1].item()))
         v1 = evec_t[:, 1].numpy()
     elif len(da) >= 32:
@@ -520,18 +519,18 @@ def _fiedler_cheeger_split(Wa: np.ndarray, da: np.ndarray, *, det: bool = False)
     return lam2, order[:best_k], order[best_k:]
 
 
-@torch.no_grad()
+@xp.no_grad()
 def spectral_component_partition(
-    edge_src: torch.Tensor,
-    edge_dst: torch.Tensor,
-    edge_w: torch.Tensor,
-    lm_idx: torch.Tensor,
+    edge_src: xp.Tensor,
+    edge_dst: xp.Tensor,
+    edge_w: xp.Tensor,
+    lm_idx: xp.Tensor,
     N: int,
     L: int,
     k_knn: int,
     scale_mult: float = _SOFT_SPEC_SCALE_MULT,
     out_dim: int = 2,
-    patch_w: torch.Tensor | None = None,
+    patch_w: xp.Tensor | None = None,
 ) -> list[dict]:
     """Hierarchical additive raw-lam2 Fiedler partition of the M x M patch k-NN graph.
 
@@ -547,6 +546,8 @@ def spectral_component_partition(
     sqrt(R_c / R_pool) matching |dA / dY| ~ R^(-1/2). Isolated zero-degree patches
     receive label -1 in sub-levels. At most _MAX_BLEND_DEPTHS levels are emitted.
     """
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
     full_level = [{"n_comp": 1, "cp": None, "cl": None, "comp_w": None, "pt_w": None}]
     if N == 0 or L == 0 or (patch_w is None and edge_src.numel() == 0):
         return full_level
@@ -556,7 +557,7 @@ def spectral_component_partition(
         u = pa.index_select(0, edge_src.long())
         v = pa.index_select(0, edge_dst.long())
         ok = u != v
-        W_flat = torch.zeros((L * L,), device=dev, dtype=torch.float64)
+        W_flat = xp.zeros((L * L,), device=dev, dtype=xp.float64)
         if bool(ok.any().item()):
             W_flat.index_add_(0, u[ok] * L + v[ok], edge_w[ok].double())
         W = W_flat.view(L, L).cpu().numpy()
@@ -578,24 +579,24 @@ def spectral_component_partition(
                 continue
             if nc_l == 1 and int((cl_l >= 0).sum().item()) >= int(n_active):
                 continue
-            cnt_c = torch.bincount(cp_l.clamp_min(0).long(), minlength=nc_l).to(torch.float32)
+            cnt_c = xp.bincount(cp_l.clamp_min(0).long(), minlength=nc_l).to(xp.float32)
             # Exclude unassigned (-1) points from component 0's count
             n_unassigned = int((cp_l < 0).sum().item())
             if n_unassigned > 0:
                 cnt_c[0] = (cnt_c[0] - float(n_unassigned)).clamp_min(0.0)
             scale_c = (cnt_c / float(max(N, 1))).clamp_min(0.0).pow(dim_exp)
-            pt_s = torch.where(cp_l >= 0, scale_c.index_select(0, cp_l.clamp_min(0).long()), torch.zeros((N,), device=dev, dtype=torch.float32)).unsqueeze(1)
+            pt_s = xp.where(cp_l >= 0, scale_c.index_select(0, cp_l.clamp_min(0).long()), xp.zeros((N,), device=dev, dtype=xp.float32)).unsqueeze(1)
             pw = (lv['pt_w'] * pt_s) if lv['pt_w'] is not None else pt_s
             cw = (lv['comp_w'] * scale_c) if lv['comp_w'] is not None else scale_c
             out.append({**lv, 'comp_w': cw.contiguous(), 'pt_w': pw.contiguous()})
         return out
 
     deg = W.sum(axis=1)
-    pa_cnt = torch.bincount(pa, minlength=L).cpu().numpy()
+    pa_cnt = xp.bincount(pa, minlength=L).cpu().numpy()
     act = np.flatnonzero((deg > 1e-12) & (pa_cnt > 0))
     if len(act) == 0:
-        cp_t = torch.full((N,), -1, device=dev, dtype=torch.int32)
-        cl_t = torch.full((L,), -1, device=dev, dtype=torch.int32)
+        cp_t = xp.full((N,), -1, device=dev, dtype=xp.int32)
+        cl_t = xp.full((L,), -1, device=dev, dtype=xp.int32)
         return [{"n_comp": 0, "cp": cp_t, "cl": cl_t, "comp_w": None, "pt_w": None}]
     if len(act) < _MIN_SPLIT_PATCHES or scale_mult <= 0.0:
         # Still run exact connected components on tiny graphs (e.g. 2 disconnected pairs of 2 patches)
@@ -605,10 +606,10 @@ def spectral_component_partition(
         cl_np = np.full((L,), -1, dtype=np.int32)
         for ci in range(nc_s):
             cl_np[act[lab_s == ci]] = ci
-        cl_t = torch.as_tensor(cl_np, device=dev, dtype=torch.int32).contiguous()
+        cl_t = xp.as_tensor(cl_np, device=dev, dtype=xp.int32).contiguous()
         cp_t = cl_t.index_select(0, pa).contiguous()
         pw_t = (cp_t >= 0).float().unsqueeze(1).contiguous()
-        return _wrap_additive([{"n_comp": int(nc_s), "cp": cp_t, "cl": cl_t, "comp_w": torch.ones((int(nc_s),), device=dev, dtype=torch.float32), "pt_w": pw_t}], n_active=len(act))
+        return _wrap_additive([{"n_comp": int(nc_s), "cp": cp_t, "cl": cl_t, "comp_w": xp.ones((int(nc_s),), device=dev, dtype=xp.float32), "pt_w": pw_t}], n_active=len(act))
 
     k_eff = max(int(k_knn), 1)
     min_w = 1.0 - _POOL_SKIP_WEIGHT
@@ -678,26 +679,26 @@ def spectral_component_partition(
         for ci, (nodes, w_val) in enumerate(blk_list):
             cl_np[nodes] = ci
             cw_np[ci] = float(w_val)
-        cl_t = torch.as_tensor(cl_np, device=dev, dtype=torch.int32).contiguous()
+        cl_t = xp.as_tensor(cl_np, device=dev, dtype=xp.int32).contiguous()
         cp_t = cl_t.index_select(0, pa).contiguous()
-        cw_t = torch.as_tensor(cw_np, device=dev, dtype=torch.float32).contiguous()
-        pw_t = torch.where(cp_t >= 0, cw_t.index_select(0, cp_t.clamp_min(0).long()), torch.zeros((N,), device=dev, dtype=torch.float32)).unsqueeze(1).contiguous()
+        cw_t = xp.as_tensor(cw_np, device=dev, dtype=xp.float32).contiguous()
+        pw_t = xp.where(cp_t >= 0, cw_t.index_select(0, cp_t.clamp_min(0).long()), xp.zeros((N,), device=dev, dtype=xp.float32)).unsqueeze(1).contiguous()
         levels.append({"n_comp": len(blk_list), "cp": cp_t, "cl": cl_t, "comp_w": cw_t, "pt_w": pw_t})
     return _wrap_additive(levels, n_active=len(act))
 
 
-@torch.no_grad()
+@xp.no_grad()
 def build_population_state(
-    X_t: torch.Tensor,
-    D_init: torch.Tensor | None,
-    alpha_pt: torch.Tensor | None,
+    X_t: xp.Tensor,
+    D_init: xp.Tensor | None,
+    alpha_pt: xp.Tensor | None,
     w_iso: float,
-    lm_idx: torch.Tensor,
-    B_vals: torch.Tensor,
+    lm_idx: xp.Tensor,
+    B_vals: xp.Tensor,
     L: int,
-    edge_src: torch.Tensor | None = None,
-    edge_dst: torch.Tensor | None = None,
-    edge_w: torch.Tensor | None = None,
+    edge_src: xp.Tensor | None = None,
+    edge_dst: xp.Tensor | None = None,
+    edge_w: xp.Tensor | None = None,
     k_knn: int = 15,
     t_var: float = 1.0,
     blur: float = 1.0,
@@ -716,10 +717,10 @@ def build_population_state(
     else:
         raw_levels = [{"n_comp": 1, "cp": None, "cl": None, "comp_w": None, "pt_w": None}]
 
-    d_star_shared: torch.Tensor | None = None
+    d_star_shared: xp.Tensor | None = None
     if len(raw_levels) > 1 and (N * L) <= 4_000_000 and not (alpha_pt is not None and D_init is not None):
         dev_x = X_t.device
-        d_star_shared = torch.empty((L, N), device=dev_x, dtype=torch.float32)
+        d_star_shared = xp.empty((L, N), device=dev_x, dtype=xp.float32)
         z_f = z_x.float()
         v_f = (v_x * float(t_var)).float()
         small_s = (N * L) <= _EXACT_SORT_LIMIT
@@ -731,7 +732,7 @@ def build_population_state(
             b0 = min(a0 + _TILE_ROWS, N)
             xb = X_t[a0:b0]
             if small_s:
-                A0 = torch.cdist(xb.double(), z_x, compute_mode="donot_use_mm_for_euclid_dist")
+                A0 = xp.cdist(xb.double(), z_x, compute_mode="donot_use_mm_for_euclid_dist")
                 A0 = A0.square().add_(v_x * float(t_var)).clamp_min(0.0).sqrt()
             else:
                 xc = xb.float() - mu_0
@@ -761,10 +762,10 @@ def build_population_state(
             for ci, bk in enumerate(buckets):
                 offs[ci + 1] = offs[ci] + len(bk)
             cols = np.concatenate(buckets) if offs[-1] > 0 else np.zeros((0,), dtype=np.int32)
-            c_off = torch.as_tensor(offs, device=X_t.device, dtype=torch.int32).contiguous()
-            c_cols = torch.as_tensor(cols, device=X_t.device, dtype=torch.int32).contiguous()
+            c_off = xp.as_tensor(offs, device=X_t.device, dtype=xp.int32).contiguous()
+            c_cols = xp.as_tensor(cols, device=X_t.device, dtype=xp.int32).contiguous()
         nc_lv = int(lv["n_comp"])
-        sw_sb = torch.zeros((2 * max(nc_lv, 1),), device=X_t.device, dtype=torch.float64)
+        sw_sb = xp.zeros((2 * max(nc_lv, 1),), device=X_t.device, dtype=xp.float64)
         if nc_lv == 1 and lv["cp"] is None:
             sp = float(_dsum(p_n.double()).item())
             sq = float(_dsum(q_n.double()).item())
@@ -778,14 +779,14 @@ def build_population_state(
         elif nc_lv > 0 and lv["cp"] is not None:
             cp_l = lv["cp"].long(); cl_l = lv["cl"].long()
             valid_p = cp_l >= 0; valid_l = cl_l >= 0
-            ps_c = torch.zeros((nc_lv,), device=X_t.device, dtype=torch.float64)
-            qs_c = torch.zeros((nc_lv,), device=X_t.device, dtype=torch.float64)
+            ps_c = xp.zeros((nc_lv,), device=X_t.device, dtype=xp.float64)
+            qs_c = xp.zeros((nc_lv,), device=X_t.device, dtype=xp.float64)
             if bool(valid_p.any().item()):
                 ps_c.scatter_add_(0, cp_l[valid_p], p_n[valid_p].double())
             if bool(valid_l.any().item()):
                 qs_c.scatter_add_(0, cl_l[valid_l], q_n[valid_l].double())
             sw_sb[0::2] = ps_c * qs_c
-            sb_c = torch.zeros((nc_lv,), device=X_t.device, dtype=torch.float64)
+            sb_c = xp.zeros((nc_lv,), device=X_t.device, dtype=xp.float64)
             if bool(valid_p.any().item()) and bool(valid_l.any().item()):
                 # Single streamed pass over rows avoids nc_lv Python loops on fragmented graphs (e.g. hier_tree nc=57)!
                 for a0 in range(0, N, _TILE_ROWS):
@@ -813,19 +814,19 @@ def build_population_state(
     }
 
 
-@torch.no_grad()
+@xp.no_grad()
 def compute_patch_moments_y_torch(
-    Y: torch.Tensor, lm_idx: torch.Tensor, B_vals: torch.Tensor, inv_cnt: torch.Tensor, t_var: float = 1.0, b2: float = 0.0,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    Y: xp.Tensor, lm_idx: xp.Tensor, B_vals: xp.Tensor, inv_cnt: xp.Tensor, t_var: float = 1.0, b2: float = 0.0,
+) -> tuple[xp.Tensor, xp.Tensor]:
     """Compute unweighted patch centroids Z (L, D) and t_var * v + b2 (L,) in pure PyTorch."""
     L, D = int(inv_cnt.shape[0]), int(Y.shape[1])
-    Z = torch.zeros((L, D), device=Y.device, dtype=torch.float32)
+    Z = xp.zeros((L, D), device=Y.device, dtype=xp.float32)
     idx_l = lm_idx.long()
     K = int(idx_l.shape[1])
     for k in range(K):
         Z.index_add_(0, idx_l[:, k], B_vals[:, k : k + 1] * Y)
     Z.mul_(inv_cnt.unsqueeze(1))
-    v = torch.zeros((L,), device=Y.device, dtype=torch.float32)
+    v = xp.zeros((L,), device=Y.device, dtype=xp.float32)
     if float(t_var) != 0.0:
         for k in range(K):
             d2 = (Y - Z.index_select(0, idx_l[:, k])).square().sum(dim=1)
@@ -836,13 +837,13 @@ def compute_patch_moments_y_torch(
     return Z, v
 
 
-@torch.no_grad()
+@xp.no_grad()
 def compute_pop_grad_torch(
-    Y: torch.Tensor, Z: torch.Tensor, tv_excess: torch.Tensor, q_lm: torch.Tensor,
-    B_tgt: torch.Tensor, p_row: torch.Tensor, col_major: bool = False,
-    comp_pt: torch.Tensor | None = None, comp_lm: torch.Tensor | None = None, n_comp: int = 1,
+    Y: xp.Tensor, Z: xp.Tensor, tv_excess: xp.Tensor, q_lm: xp.Tensor,
+    B_tgt: xp.Tensor, p_row: xp.Tensor, col_major: bool = False,
+    comp_pt: xp.Tensor | None = None, comp_lm: xp.Tensor | None = None, n_comp: int = 1,
     b2: float = 1.0,
-) -> torch.Tensor:
+) -> xp.Tensor:
     """Reference PyTorch fallback for frozen one-ended whole-patch correlation gradient.
 
     Uses cancellation-free shifted pivot da = a - a0 = e / ((r + r0) * (a + a0))
@@ -852,7 +853,7 @@ def compute_pop_grad_torch(
     """
     N, D = int(Y.shape[0]), int(Y.shape[1])
     if N == 0 or int(Z.shape[0]) == 0:
-        return torch.zeros_like(Y)
+        return xp.zeros_like(Y)
     T = B_tgt.T if col_major else B_tgt  # (N, L)
     diff = Y.unsqueeze(1) - Z.unsqueeze(0)  # (N, L, D)
     b2_f = max(float(b2), 0.0)
@@ -863,10 +864,10 @@ def compute_pop_grad_torch(
     a = r.sqrt()
     da = (e / ((r + r0) * (a + a0))) if b2_f > 0.0 else a
     denom = (a * r).clamp_min(1e-12)
-    out = torch.zeros_like(Y)
+    out = xp.zeros_like(Y)
     neg_half_inv_n = -0.5 / float(N)
 
-    def _slope_mu(w: torch.Tensor, d_a: torch.Tensor, t_v: torch.Tensor) -> tuple[float, float]:
+    def _slope_mu(w: xp.Tensor, d_a: xp.Tensor, t_v: xp.Tensor) -> tuple[float, float]:
         sw = float(_dsum(w).item())
         if sw <= 0.0:
             return 0.0, 0.0

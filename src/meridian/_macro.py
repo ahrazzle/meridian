@@ -16,7 +16,7 @@ distances between patch centroids in the input:
 """
 from __future__ import annotations
 import numpy as np
-import torch
+from . import _arrays as xp
 
 _S = np.linspace(0.0, 2.0, 2049)
 _CDF = (
@@ -57,58 +57,58 @@ def _ball_cdf_table(dim: int) -> tuple[np.ndarray, float]:
     _BALL_CDF_CACHE[d] = (cdf, med)
     return cdf, med
 
-_TRIU_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
+_TRIU_CACHE: dict[tuple[int, str], tuple[xp.Tensor, xp.Tensor]] = {}
 
 
-def weighted_median(values: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+def weighted_median(values: xp.Tensor, weights: xp.Tensor) -> xp.Tensor:
     """Smallest value at which the cumulative weight reaches half the total."""
-    order = torch.argsort(values)
-    cum = torch.cumsum(weights[order].double(), 0)
-    k = torch.searchsorted(cum, 0.5 * cum[-1]).clamp_max(len(order) - 1)
+    order = xp.argsort(values)
+    cum = xp.cumsum(weights[order].double(), 0)
+    k = xp.searchsorted(cum, 0.5 * cum[-1]).clamp_max(len(order) - 1)
     return values[order[k]]
 
 
-def pair_scale_tensor(dist: torch.Tensor, pair_weight: torch.Tensor, floor: float = 1e-9) -> torch.Tensor:
+def pair_scale_tensor(dist: xp.Tensor, pair_weight: xp.Tensor, floor: float = 1e-9) -> xp.Tensor:
     """Weighted median of finite upper-triangle entries above ``floor`` (no device sync)."""
     m = dist.shape[0]
     if m < 2:
         return dist.new_ones(())
     key = (m, str(dist.device))
-    iu = _TRIU_CACHE.get(key)
+    iu = xp.cached(_TRIU_CACHE).get(key)
     if iu is None:
-        idx = torch.triu_indices(m, m, 1, device=dist.device)
+        idx = xp.triu_indices(m, m, 1, device=dist.device)
         iu = (idx[0], idx[1])
-        _TRIU_CACHE[key] = iu
+        xp.cached(_TRIU_CACHE)[key] = iu
     d_flat = dist[iu[0], iu[1]]
-    finite = torch.isfinite(d_flat) & (d_flat > floor)
-    d_safe = torch.where(finite, d_flat, torch.zeros_like(d_flat))
+    finite = xp.isfinite(d_flat) & (d_flat > floor)
+    d_safe = xp.where(finite, d_flat, xp.zeros_like(d_flat))
     w_flat = pair_weight[iu[0], iu[1]] * finite.to(pair_weight.dtype)
-    d_sorted, order = torch.sort(d_safe)
-    cum = torch.cumsum(w_flat[order], 0)
+    d_sorted, order = xp.sort(d_safe)
+    cum = xp.cumsum(w_flat[order], 0)
     tot = cum[-1]
-    k = torch.searchsorted(cum, 0.5 * tot).clamp_max(len(d_sorted) - 1)
+    k = xp.searchsorted(cum, 0.5 * tot).clamp_max(len(d_sorted) - 1)
     med = d_sorted[k]
-    return torch.where(tot > 0.0, med, torch.ones_like(med))
+    return xp.where(tot > 0.0, med, xp.ones_like(med))
 
 
-def pair_scale(dist: torch.Tensor, pair_weight: torch.Tensor, floor: float = 1e-9) -> float:
+def pair_scale(dist: xp.Tensor, pair_weight: xp.Tensor, floor: float = 1e-9) -> float:
     """Weighted median of finite entries of a distance matrix above ``floor``."""
-    finite = torch.isfinite(dist) & (dist > floor)
+    finite = xp.isfinite(dist) & (dist > floor)
     w = pair_weight * finite.to(pair_weight.dtype)
     if not bool((w > 0).any()):
         return 1.0
-    d_safe = torch.where(finite, dist, torch.zeros_like(dist))
+    d_safe = xp.where(finite, dist, xp.zeros_like(dist))
     return float(weighted_median(d_safe.reshape(-1), w.reshape(-1)))
 
 
 def macro_target(
-    D: torch.Tensor,
-    mass: torch.Tensor,
+    D: xp.Tensor,
+    mass: xp.Tensor,
     power: float = 1.0,
     blend: float = 1.0,
     exponent: float = 1.0,
     n_components: int = 2,
-) -> torch.Tensor:
+) -> xp.Tensor:
     """Target distances in units of their mass-weighted median over finite pairs.
 
     Disconnected (infinite) pairs remain 0 in the target and receive zero weight
@@ -116,30 +116,30 @@ def macro_target(
     """
     M = D.shape[0]
     m = mass / mass.mean().clamp_min(1e-12)
-    finite = torch.isfinite(D)
+    finite = xp.isfinite(D)
     W = (m[:, None] * m[None, :]) * finite.to(D.dtype)
-    W = W - torch.diag(torch.diagonal(W))
-    D_safe = torch.where(finite, D, torch.zeros_like(D))
+    W = W - xp.diag(xp.diagonal(W))
+    D_safe = xp.where(finite, D, xp.zeros_like(D))
     scale = max(pair_scale(D_safe, W), 1e-6)
     x = (D_safe / scale).fill_diagonal_(0.0)
     if blend <= 0.0 or M < 3:
         return x if exponent == 1.0 else (x ** exponent)
-    iu = torch.triu_indices(M, M, 1, device=D.device)
+    iu = xp.triu_indices(M, M, 1, device=D.device)
     d_all = x[iu[0], iu[1]]
     w_all = W[iu[0], iu[1]].double()
     f_all = finite[iu[0], iu[1]]
     if not bool(f_all.any()):
         return x
-    idx_f = torch.where(f_all)[0]
+    idx_f = xp.where(f_all)[0]
     d = d_all[idx_f]
     w = w_all[idx_f]
-    order = torch.argsort(d, stable=True)
+    order = xp.argsort(d, stable=True)
     ws = w[order]
-    cum = torch.cumsum(ws, 0)
+    cum = xp.cumsum(ws, 0)
     rank = ((cum - 0.5 * ws) / cum[-1].clamp_min(1e-300)).cpu().numpy()
     cdf_d, med_d = _ball_cdf_table(n_components)
-    law = torch.as_tensor(np.interp(rank, cdf_d, _S) / max(med_d, 1e-12), device=D.device, dtype=D.dtype)
-    disc = torch.zeros_like(x)
+    law = xp.as_tensor(np.interp(rank, cdf_d, _S) / max(med_d, 1e-12), device=D.device, dtype=D.dtype)
+    disc = xp.zeros_like(x)
     pos = idx_f[order]
     disc[iu[0][pos], iu[1][pos]] = law
     disc = disc + disc.T

@@ -9,7 +9,7 @@ from __future__ import annotations
 import ctypes
 import math
 
-import torch
+from . import _arrays as xp
 
 from ._opt_cuda import _launch_ex
 from ._population import _moment_basis, compute_patch_moments_x
@@ -119,12 +119,12 @@ def _run(name, tensors, args, n):
 def input_moments(X, idx, B, L):
     """The same pivot as compute_patch_moments_x, without expanding patches."""
     n, d = X.shape
-    if not n or X.dtype != torch.float32 or X.device.type != "cuda":
+    if not n or X.dtype != xp.float32 or X.device.type != "cuda":
         return compute_patch_moments_x(X, idx, B, L)
     ll, weight, q, start = _moment_basis(X, idx, B, L)
     ll, weight = ll.contiguous(), weight.contiguous()
-    safe = torch.where(q>0., q, torch.ones_like(q))
-    delta, variance = torch.zeros_like(start), torch.zeros_like(q)
+    safe = xp.where(q>0., q, xp.ones_like(q))
+    delta, variance = xp.zeros_like(start), xp.zeros_like(q)
     step = max(1, (1 << 24) // max(1, d))
     for var in (False, True):
         for a in range(0, n, step):
@@ -161,11 +161,11 @@ def pass_over(dist, step, row, patch, prior, bins, warp, phase, *,
             offset = head[a//256]
             stop = head[(end+255)//256]
             done = stop if end == len(row) else head[end//256]
-            tile = torch.zeros(stop-offset, device=row.device, dtype=torch.uint8)
+            tile = xp.zeros(stop-offset, device=row.device, dtype=xp.uint8)
             if pending is not None:
                 tile[:len(pending)].copy_(pending)
             layout = (*layout[:-1], tile)
-        if torch.is_tensor(mix):
+        if xp.is_tensor(mix):
             h, g, blend = 0., 0., mix.float().contiguous()
         else:
             h, g, blend = float(mix), 1.0-float(mix), None

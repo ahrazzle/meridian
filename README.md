@@ -1,4 +1,4 @@
-# MERIDIAN (meridian-embed 0.23.0)
+# MERIDIAN (meridian-embed 0.24.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/meridian/blob/main/paper/MERIDIAN.pdf)
 [![PyPI](https://img.shields.io/pypi/v/meridian-embed.svg)](https://pypi.org/project/meridian-embed/)
@@ -8,7 +8,13 @@ https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
 
 **MERIDIAN** is a zero-tuning-knob manifold embedding library for tabular and single-cell data. It preserves local neighborhoods, unrolls curved manifolds without distorting flat clouds, and supports zero-drift out-of-sample `transform()` and streaming `partial_fit()` from small tables up to tens of millions of cells.
 
-In **0.23.0**, multi-scale local-rank ascent and rest-calibrated out-of-sample placement lift Recall@1 by **+15 to +29 pp** across Open-20 (1.20× faster), Suite-71 (1.13× faster), and million-cell atlases (+12–18% wall), cut 250k Gaussian duplicate collisions **2,079/4,456 → 0**, lift real single-cell frozen `partial_fit()` on 10/10 splits, cut wide-D VRAM 2.2×–3.7×, and keep 0.0 CPU determinism.
+In **0.24.0**, eligible Linux `sm_80+` 2-D GPU runs use a native CUDA Driver + cuFFT runtime **without importing PyTorch, Numba, or NVRTC** (installed for CPU, 3-D, `core`, compressed, precomputed, `k>64`). Host RAM drops up to **10.4×** (4,788 → **459 MiB**; **424 MiB** torch-free), first L4 `fit()` runs **4.3×–4.6× faster**, and H100 atlases run **1.29×–1.35× faster** saving 4.38–4.81 GiB.
+
+![MERIDIAN 0.24.0 PyTorch-free native GPU host memory reduction, cold-start and atlas speedups, and quality parity](docs/meridian-v024-native-memory.png)
+
+*Paired L4 and H100 fresh-process runs (0.23.0 vs. 0.24.0 wheel): host `VmHWM` drops up to 10.4× in the same env (459 MiB; 424 MiB / 11.3× without PyTorch, 0 `libtorch`/`libnvrtc` mapped), first-call L4 `fit()`/`transform()` run 4.6×/34× faster, H100 atlases run 1.29×–1.35× faster, and Open-20 quality moves <0.001.*
+
+In **0.23.0**, multi-scale local-rank ascent and rest-calibrated out-of-sample placement lifted Recall@1 by +15 to +29 pp across Open-20 (1.20× faster), Suite-71 (1.13× faster), and million-cell atlases, cut 250k Gaussian duplicate collisions 2,079/4,456 → 0, and lifted real single-cell frozen `partial_fit()` on 10/10 splits.
 
 ![MERIDIAN 0.23.0 local neighbor order, out-of-sample duplicate elimination, and real single-cell frozen partial_fit gains](docs/meridian-v023-local-order-oos.png)
 
@@ -42,6 +48,27 @@ In **0.22.0**, custom full-row CUDA operators sped up warm H100 atlases and extr
 
 *Full-row CUDA maps across 585k lung, 1.26M immune, 1.3M mouse brain, and 14.27M 607-species atlases.*
 
+## What Changed in 0.24.0 (PyTorch-Free Native 2-D GPU Runtime & 11× Lower Host RAM)
+
+- **Native CUDA Driver + cuFFT runtime (`src/meridian/_native/`, `_arrays.py`):** Eligible Linux `sm_80+` 2-D GPU calls run on stream-ordered CUDA Driver arrays with precompiled 8-arch cubins (`sm_80..sm_120`) and **zero `torch`/`numba`/`nvrtc` imports**. PyTorch and Numba stay installed for CPU, 3-D, `core`, compressed, precomputed, and `k>64` paths.
+- **Up to 10.4× lower host RAM (`VmHWM`) & 4.6× faster first calls:** Fresh L4 10k × 50 RAM drops 4,788 → **459 MiB** (10.4×; **424 MiB** without PyTorch, 0 `libtorch`/`libnvrtc` mapped). `import` drops 2.60 → **0.018 s** (147×), first `fit()` 10.49 → **2.29 s** (4.6×), first `transform()` 0.981 → **0.029 s** (34×), and first frozen `partial_fit()` 0.821 → **0.213 s** (3.9×).
+- **Faster million-cell H100 atlases & 250k Gaussian stress:** H100 1.3M Brain cold fits drop 13.69 → **5.78 s** (2.37×), warm fits 6.46 → **4.80 s** (1.35×), and RAM 6,641 → **2,159 MiB** (-4.38 GiB). 14.27M Atlas drops 86.71 → **67.16 s** (1.29×) saving 4.81 GiB (32.07 → 27.26 GiB). L4 250k Gaussian `fit()`/`transform()` run 2.43×/3.87× faster with 5.3× less RAM and 0 dups.
+- **Hardening, packaging & 0.0 CPU determinism:** Decoupled `libcufft` from `nvidia-cuda-nvrtc`, deferred sticky GPU index checks, `O(prefix)` large-N permutations (N ≥ 215M), `mmap` pin cleanup, `data_ptr()` graph keys, 0.54 MiB pure source sdist + 8.53 MiB 8-arch CUDA wheel (35.4 s build), single-column `mean_around()` guard, and exact 0.0 CPU T=1/4/8 determinism.
+
+| Paired GPU & CPU Benchmark (0.23.0 → 0.24.0) | Host VmHWM (MiB) | Cold / Fit Wall (s) | Warm / OOS Wall (s) | Quality / Parity |
+|---|---:|---:|---:|---|
+| **L4 10k × 50 (fresh process, std env)** | 4788.1 → **458.5** | 10.490 → **2.288** | 1.024 → 1.236 (warm) | tr 0.981→**0.029s**, pf 0.821→**0.213s** |
+| **L4 10k × 50 (isolated, no torch/nvrtc)** | 4788.1 → **423.9** | 10.490 → **2.358** | 0.981 → **0.049** (tr) | 0 `libtorch`, 0 `libnvrtc` mapped |
+| **L4 15.5k × 307 (fresh process)** | 4833.2 → **542.1** | 10.180 → **2.345** | 1.183 → 1.388 (warm) | tr 0.931→**0.034s**, pf 0.774→**0.242s** |
+| **L4 250k / 250k 50-D Gaussian** | 5276.8 → **1004.7** | 13.132 → **5.409** | 1.549 → **0.400** (tr) | 0 dups, 0.0 drift, std 0.9056→**0.9065** |
+| **L4 2k × 4096 Wide-D** | 4841.4 → **525.4** | 2.165 → **1.690** | 1.003 → **0.359** (tr) | `torch_loaded = False` |
+| **L4 Open-20 Suite (20 sets, 3 seeds)** | 6100.0 → **1692.7** | 1.321 → 1.378 (mean) | — | R1 0.7912→0.7911, R15 0.6550→0.6544, GSp 0.7854→**0.7857** |
+| **H100 1.3M Mouse Brain (50-D)** | 6641.3 → **2158.7** | 13.689 → **5.780** | 6.461 → **4.802** (warm) | `torch_loaded = False`, finite |
+| **H100 14.27M Atlas607 (307-D f16)** | 32835.6 → **27913.3** | 86.708 → **67.158** | — | -4.81 GiB RAM, `torch_loaded = False` |
+| **CPU 2-D & 3-D (Spot T=4, v0.23.0 parity)** | 1833.0 (unchanged) | 0.432 / 12.071 (dig 2D/3D) | 0.0 max diff (T=1/4/8) | Bit-exact CPU parity vs. 0.23.0 |
+
+*Honest trade-offs: repeat small-N L4 fits are slower (10k: 1.024 → 1.236 s; 15.5k: 1.183 → 1.388 s; Open-20 slower on 19/20 sets, median +0.30 s / 1.35×), and repeat wide-D 2k × 4,096 calls without cuBLAS run ~2.1× (`fit`) / ~10.7× (`transform`) slower (0.805 → 1.696 s / 0.044 → 0.474 s) while cutting RAM 8.4×–9.2× and accelerating first calls. Open-20 quality moves <0.001.*
+
 ## What Changed in 0.23.0 (Multi-Scale Local Order, Collision-Free Out-of-Sample & Faster Frozen `partial_fit()`)
 
 - **Multi-scale local-rank ascent (`_ranks.py`, `_map_tree.py`):** Raises neighbor recall across scales 1 to 4k with a 0.001 entropy push and one-sided room hold. Open-20 (3 seeds) Recall@1 jumps 0.4962 → **0.7909** (+29.5 pp, 20/20 up), Recall@15 rises 0.6320 → **0.6550** (20/20 up), wall drops 1.20×; Suite-71 improves all 6 metrics.
@@ -53,7 +80,7 @@ In **0.22.0**, custom full-row CUDA operators sped up warm H100 atlases and extr
 |---|---:|---:|---:|---:|---:|---:|
 | **Open-20 (20 sets, 3 seeds)** | 0.4962 → **0.7909** | 0.6320 → **0.6550** | 0.9824 → **0.9825** | 0.7881 → 0.7854 | 1.532 → **1.275** | 198.5 → **194.0** |
 | **Suite-71 (71 sets, 3 seeds)** | 0.4152 → **0.6927** | 0.4834 → **0.4945** | 0.9223 → **0.9236** | 0.7631 → **0.7637** | 1.609 → **1.429** | 379.7 → **378.8** |
-| **Real Single-Cell Frozen Updates (10 splits)** | 0.2482 → **0.5452** | 0.3834 → **0.4189** | 0.8435 → **0.8450** (Pur) | 0.3874 → **0.4212** (Uni) | 1.010 → **0.769** | 280.7 → **256.4** |
+| **Real Single-Cell Frozen Updates (10 splits)** | 0.2482 → **0.5452** | 0.3834 → **0.4189** | 0.8435 → **0.8450** (Pur, 9 labeled) | 0.3874 → **0.4212** (Uni) | 1.010 → **0.769** | 280.7 → **256.4** |
 | **585k Human Lung (30-D, L4, 1 seed)** | 0.2893 → **0.5287** | 0.2776 → **0.2802** | 0.9713 → **0.9715** (T3k) | 0.6674 → **0.6709** | 8.28 → 9.38 | — |
 | **1.26M Human Immune (50-D, L4, 1 seed)** | 0.1433 → **0.2910** | 0.1273 → **0.1276** | 0.9547 → **0.9557** (T3k) | 0.9039 → 0.9026 | 19.76 → 23.25 | — |
 | **1.3M Mouse Brain (50-D, L4, 1 seed)** | 0.2270 → **0.4380** | 0.2107 → **0.2132** | 0.9587 → 0.9586 (T3k) | 0.9274 → **0.9277** | 20.31 → 22.80 | — |
@@ -149,13 +176,14 @@ All five null classes pass with **0 false unrolls**: depth nulls (0/4), row/colu
 
 ![MERIDIAN 0.17.0 streaming and composition-shift benchmark plate](docs/meridian-v017-streaming.png)
 
-### Independent Blind Held-Out Evaluation (0.21.0 Completed; 0.22.0 Pending)
+### Independent Blind Held-Out Evaluation (0.23.0 Completed)
 
-An independent blind benchmark on 20 strictly unseen real cohorts (NVIDIA H100) evaluated **MERIDIAN 0.21.0** (not yet re-run on 0.22.0):
+An independent blind benchmark on 20 strictly unseen real cohorts (NVIDIA H100 + AMD EPYC CPU) evaluated **MERIDIAN 0.23.0** against paired live 0.22.0 and 7 incumbent methods:
 
-- **Blind `fit()` accuracy & speed (20 unseen cohorts):** MERIDIAN 0.21.0 ranked **#1 by mean on 6/9 metrics** (strict #1 on Recall@15 0.3579, Global Sp 0.8750, DEMaP 0.8240, Centroid Sp 0.8297; #1 mean Trust@15 0.9580, ARI 0.3241) and #2 on 3/9, at 1.58 s median wall, 583 MiB VRAM, 0/20 collapses.
-- **Blind `transform()`:** Ran 2.31× faster than 0.19.0 (mean 36.1 ms) with 0.0000 reference drift and higher query-to-reference Recall@15 (0.3385), Global Sp (0.8615), and Centroid Sp (0.8105).
-- **Blind caveats noted on 0.21.0:** The `numba==0.60.0` warm-cache CPU crash (0.22.0, plus defensive 3-D guard in 0.22.1) and CPU thread-count determinism (0.22.1) are **fixed**. Host RSS (~5.16 GiB median on GPU), frozen `partial_fit()` within-query recall (-1.08 pp), and 250k 50-D Gaussian `transform()` mode collisions remain open.
+- **Blind `fit()` (20 unseen cohorts):** MERIDIAN 0.23.0 rose from 4/9 to **5/9 strict 95% #1 of 8** (**6/9 #1 mean**, none below #2): strict #1 on Trust@15 (0.9602 vs. openTSNE 0.9565), Recall@15 (0.3647, 19/1/0 vs. 0.22.0), Global Sp (0.8747), DEMaP (0.8246), Centroid Sp (0.8321); #1 mean ARI (0.3145); median 1.62 s, 543.9 MiB VRAM, 0/20 false unrolls.
+- **Blind `transform()` & frozen `partial_fit()`:** `transform()` lifted query-to-reference Recall@15 by **+0.0327** (0.3384 → **0.3712**, 20/0/0 W/T/L, -19.7% VRAM, 0.0000 drift) with 6 significant wins; frozen `partial_fit()` cured 0.22.0's within-query dip (+0.0184 to **0.3044**, 18/0/2 W/T/L) and lifted query-to-reference Recall@15 +0.0134 (0.0000 drift).
+- **Noise & null verification (PASS):** Exact 0.0 CPU T=1/4/8 determinism on 12/12 2-D and 3-D sets, 10/10 `numba==0.60.0` warm-cache passes, 0/0 float32 collisions on 250k/250k 50-D Gaussian `transform()` and frozen `partial_fit()`, and 0 false unrolls across all 5 null classes.
+- **Honest blind caveats on 0.23.0:** GPU host RSS remained ~5.21 GiB median (resolved in 0.24.0), mean sealed `fit()` rose 1.50 → 1.75 s (median ratio 0.98×, 11/0/9), 250k Gaussian `transform()` `radial_ks` rose 0.017 → 0.111 (frozen `partial_fit()` dropped 0.128 → 0.025), and OOS Global Sp shifted -0.0020/-0.0037 vs. 0.22.0 (still above 0.18.0).
 
 ## 71-Dataset Benchmark — 0.21.0 vs. 0.22.0 (15 Methods, NVIDIA H100)
 

@@ -7,10 +7,21 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
 import numpy as np
-import torch
+from . import _arrays as xp
+
+
+WARP = 32
+
+
+def capacity(n):
+    """Storage only: share a CUDA image across widths in the same warp tile."""
+    return ((n + WARP - 1) // WARP) * WARP
 
 
 def _checked(result):
+    if xp.native():
+        from ._native.driver import checked
+        return checked(result)
     status, *values = result
     if int(status):
         raise RuntimeError(f"MERIDIAN CUDA: {status}")
@@ -37,12 +48,14 @@ _AHEAD: dict = {}      # compilations that other threads do or have done
 
 
 def _key(device: int, source: str, fast_math: bool) -> tuple:
-    major, minor = torch.cuda.get_device_capability(device)
+    major, minor = xp.cuda.get_device_capability(device)
     return f"{major}{minor}", source, fast_math
 
 
 def compile_ahead(device: int, sources) -> None:
     """Starts to compile kernels, given as (source, fast_math), in other threads, while this one prepares the data for them."""
+    if xp.native():
+        return  # already compiled before retaining the device
     todo = [key for key in (_key(device, *s) for s in sources) if key not in _AHEAD]
     if todo:
         pool = ThreadPoolExecutor(min(4, os.cpu_count() or 1), thread_name_prefix="meridian-compile")
@@ -68,18 +81,23 @@ def _compiled(device, source, name, fast_math):
 
 def launch(source, name, tensors, integers, blocks, threads, *, fast_math=False):
     """Launch on the current PyTorch stream; return False without CUDA bindings."""
+    if xp.native():
+        if any(not t.is_contiguous() or t.gpu is not xp.state() for t in tensors):
+            raise ValueError("Non-contiguous or foreign device array")
+        xp.state().launch(source, name, (*tensors, *integers), blocks, threads, fast=fast_math)
+        return True
     try:
         from cuda.bindings import driver, nvrtc  # noqa: F401
     except ImportError:
         return False
     dev = tensors[0].device
     assert all(t.is_contiguous() and t.device == dev for t in tensors)
-    with torch.cuda.device(dev):
+    with xp.cuda.device(dev):
         _, kernel = _compiled(dev.index, source, name, fast_math)
         args = [ctypes.c_void_p(t.data_ptr()) for t in tensors]
         args.extend(ctypes.c_int(value) for value in integers)
         pointers = np.array([ctypes.addressof(a) for a in args], dtype=np.uintp)
-        stream = torch.cuda.current_stream(dev).cuda_stream
+        stream = xp.cuda.current_stream(dev).cuda_stream
         _checked(driver.cuLaunchKernel(kernel, blocks, 1, 1, threads, 1, 1, 0,
                                        stream, pointers.ctypes.data, 0))
     return True
@@ -172,22 +190,22 @@ def squared_topk(dots, query_norm, ref_norm, k, *, diagonal=False):
     and needs hardware warp reductions; otherwise keep the tensor path.
     """
     batches, height, width = dots.shape
-    if (dots.is_cuda and torch.version.cuda and 0 < k <= 32 and dots.numel()
-            and torch.cuda.get_device_capability(dots.device)[0] >= 8
-            and all(t.is_contiguous() and t.device == dots.device and t.dtype == torch.float32
+    if (dots.is_cuda and xp.version.cuda and 0 < k <= 32 and dots.numel()
+            and xp.cuda.get_device_capability(dots.device)[0] >= 8
+            and all(t.is_contiguous() and t.device == dots.device and t.dtype == xp.float32
                     for t in (dots, query_norm, ref_norm))):
         assert query_norm.shape == (batches, height) and ref_norm.shape == (batches, width)
         assert (not diagonal or width == height) and k + int(diagonal) <= width
         n = batches * height
         values = dots.new_empty((batches, height, k))
-        ids = torch.empty_like(values, dtype=torch.long)
+        ids = xp.empty_like(values, dtype=xp.long)
         if launch(_SELECT, b"select_rows", (dots, query_norm, ref_norm, values, ids),
                   (n, height, width, k, int(diagonal)), (n+3)//4, 128):
             return values, ids
     dots.mul_(-2)
     if diagonal:
         dots.add_(query_norm[:, :, None]).add_(ref_norm[:, None, :])
-        dots.diagonal(dim1=1, dim2=2).fill_(torch.inf)
+        dots.diagonal(dim1=1, dim2=2).fill_(xp.inf)
     else:
         dots.add_(ref_norm[:, None, :]).add_(query_norm[:, :, None])
     return dots.topk(k, largest=False)

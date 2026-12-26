@@ -511,12 +511,12 @@ def test_options_outside_the_route_use_landmarks(kw, monkeypatch, dev):
 
 @devices
 @pytest.mark.parametrize("when", ["before", "during"])
-def test_too_little_memory_falls_back_to_landmarks(when, dev, monkeypatch):
+def test_too_little_memory_falls_back_to_landmarks(when, dev, monkeypatch, cuda_budget):
     import meridian.meridian as mm
     X, _ = _blobs(1500)
     if when == "before":
         torch.cuda.empty_cache()
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a: (0, 1 << 34))
+        cuda_budget("mem_get_info", lambda *a: (0, 1 << 34))
         monkeypatch.setattr(mm, "free_memory", lambda: 0)
     else:
         import meridian._allrows as R
@@ -668,15 +668,15 @@ def test_component_search_takes_little_memory_with_many_neighbours():
 
 @cuda
 @pytest.mark.parametrize("card, n, rows", [(31.5, 14_273_214, "all"), (21.4, 14_273_214, "all"), (20.5, 14_273_214, "all"), (0.1, 14_273_214, "landmarks"), (11.5, 5_000_000, "all")])
-def test_the_route_follows_the_memory_of_the_card(card, n, rows, monkeypatch):
+def test_the_route_follows_the_memory_of_the_card(card, n, rows, monkeypatch, cuda_budget):
     """50 dimensions, on cards of 32, 24 and 12 GB: all rows where they fit, else landmarks, and the model tells why."""
     import meridian.megascale as S
     calls = []
     import meridian.meridian as mm
     monkeypatch.setattr(mm, "free_memory", lambda: 1 << 40)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a: (int(card * 2**30), int((card + 0.5) * 2**30)))
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *a: 0)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *a: 0)
+    cuda_budget("mem_get_info", lambda *a: (int(card * 2**30), int((card + 0.5) * 2**30)))
+    cuda_budget("memory_reserved", lambda *a: 0)
+    cuda_budget("memory_allocated", lambda *a: 0)
     monkeypatch.setattr(MERIDIAN, "_fit_reference", lambda self, X, **k: calls.append("all" if k.get("all_rows") else "other"))
     monkeypatch.setattr(S, "fit_meridian_megascale", lambda *a, **k: calls.append("landmarks"))
     X = np.broadcast_to(np.float32(0), (n, 50))
@@ -699,8 +699,17 @@ def test_the_memory_estimate_is_an_upper_bound(n, d, kw):
     torch.cuda.empty_cache()
     before = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
-    m = MERIDIAN(device="cuda", seed=0, atlas_size=n // 5, **kw).fit(X)
+    from meridian import _arrays
+    m = MERIDIAN(device="cuda", seed=0, atlas_size=n // 5, **kw)
+    card = _arrays._device(m)
+    if card is not None:
+        native_base = card.live
+        card.peak = native_base
+    m.fit(X)
     peak = torch.cuda.max_memory_allocated() - before
+    if card is not None:
+        assert m._native_fit and card.peak > native_base
+        peak += card.peak - native_base
     assert m.fit_route_ == {"rows": "all", "reason": None}
     assert peak < _all_rows_memory(n, d, kw.get("n_neighbors", 15), len(m._macro_centroids))
 

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.24.0 — 2026-12-26
+
+### Added & Improved
+- **Self-contained PyTorch-free native 2-D GPU runtime (`src/meridian/_native/`, `_arrays.py`):** Eligible Linux Ampere+ (`sm_80+`) 2-D GPU calls (`n_components=2`, dense features, `core=False`, `compression=0`, `n_neighbors<=64`) now run on stream-ordered CUDA Driver arrays (`libcuda.so.1`) and `libcufft` with precompiled 8-target ELF cubin bundles (`sm_80, 86, 87, 89, 90, 100, 101, 120`) without importing PyTorch, Numba, or NVRTC. PyTorch (`torch>=2.1`) and Numba (`numba>=0.59`) remain installed dependencies for CPU, 3-D, `core=True`, compressed, `metric="precomputed"`, `n_neighbors>64`, and pre-Ampere fallbacks.
+- **Up to 11.3× lower GPU host RAM (`VmHWM`) and 4.6× faster cold starts:**
+  - `10k × 50` fresh-process L4 host peak RAM drops 4,788.1 → **458.5 MiB** (10.4× less) in a standard PyTorch environment and to **423.9 MiB** (11.3× less) in a PyTorch-free, NVRTC-free venv (`numpy`, `scipy`, `nvidia-cufft-cu12` only; 0 `libtorch` and 0 `libnvrtc` mapped).
+  - `import meridian` drops 2.599 → **0.018 s** (147×), cold L4 `10k` fit drops 10.490 → **2.288 s** (4.59×), first-call `transform(1k)` drops 0.981 → **0.029 s** (34.2×), and first-call frozen `partial_fit(1k)` drops 0.821 → **0.213 s** (3.86×). `15.5k × 307` shows matching gains (host RAM 4,833.2 → **542.1 MiB**, cold fit 10.180 → **2.345 s**, `transform` 0.931 → **0.034 s**, frozen `partial_fit` 0.774 → **0.242 s**).
+  - `250k/250k` 50-D Gaussian on L4 cuts host RAM 5.25× (5,276.8 → **1,004.7 MiB**), accelerates `fit()` 2.43× (13.132 → **5.409 s**), `transform()` 3.87× (1.549 → **0.400 s**), and frozen `partial_fit()` 1.19× (5.926 → **4.961 s**) with 0 exact duplicates and 0.0 reference drift.
+  - `2k × 4,096` Wide-D on L4 cuts host RAM 9.21× (4,841.4 → **525.4 MiB**) and runs 1.28× faster on `fit()` (2.165 → **1.690 s**) and 2.80× faster on `transform()` (1.003 → **0.359 s**).
+- **Faster million-cell H100 atlases:** On NVIDIA H100, 1.3M Mouse Brain cold fits run 2.37× faster (13.689 → **5.780 s**), warm fits run 1.35× faster (6.461 → **4.802 s**), and host peak RAM drops 3.08× (6,641.3 → **2,158.7 MiB**, -4.38 GiB). 14.27M Atlas607 (307-D float16) fits run 1.29× faster (86.708 → **67.158 s**) with 4.81 GiB less host RAM (32.07 → 27.26 GiB) (32,835.6 → **27,913.3 MiB**).
+- **Runtime, packaging, and edge-case hardening:**
+  - Decoupled `libcufft` discovery from `nvidia-cuda-nvrtc` (`_native/runtime.py`), adding `-cu13` and system `libcufft` fallbacks and loading NVRTC lazily only when uncompiled kernels exist.
+  - Replaced per-call synchronous GPU index checks with a per-`execute()` sticky error flag checked at natural host sync points and context exit (`_native/index.py`, `driver.py`, `buffer.py`, `runtime.py`).
+  - Parallelized `packaging/build_cuda.py` across CPU cores (8-arch build 161 s → **35.4 s**) and updated `.github/workflows/publish.yml` to build pure source sdists (`0.54 MiB` / 0.57 MB) before bundling 8-arch CUDA wheels (`8.53 MiB` / 8.94 MB).
+  - Made `HostGenerator.permutation()` `O(prefix)` for `n >= 214,748,364`, closed anonymous `mmap` buffers on pin failures (`_native/api.py`), keyed `Refresh` graph caches on `data_ptr()` (`_native/graph.py`), and guarded single-column `mean_around()` in `_ranks.py` for `N=3, k=1`.
+  - Refreshed the README independent blind held-out summary with the delivered 0.23.0 report (5/9 strict 95% #1 of 8, 6/9 #1 by mean, exact 0.0 CPU determinism on 12/12 2-D and 3-D sets, 0 collisions).
+
+### Trade-offs & Verification
+- **Honest trade-offs:** Warm small-`N` L4 fits add ~0.21 s on `10k × 50` (1.024 → 1.236 s) and `15.5k × 307` (1.183 → 1.388 s), running slower on 19/20 Open-20 datasets by median +0.30 s (median 0.90 → 1.17 s, 1.35×; mean 1.321 → 1.378 s) and structureless 5k–100k L4 fits +0.08 to +0.33 s, and repeat warm wide-feature `2k × 4,096` calls run ~2.1× (`fit`: 0.805 → 1.696 s) / ~10.7× (`transform`: 0.044 → 0.474 s) slower without cuBLAS GEMM (while cutting host RAM 8.4×–9.2× and running 2.7×–3.6× faster on first calls), while cold starts are 4.3×–4.6× faster and large 250k–14.27M fits are 1.29×–2.43× faster. Open-20 quality matches 0.23.0 within GPU atomic repeat noise (R@1 0.7912 → 0.7911, R@15 0.6550 → 0.6544, Trust@15 0.9825 → 0.9824, Cont@15 0.9766 → 0.9766, Global Sp 0.7854 → **0.7857**, Centroid Sp 0.8689 → **0.8695**, DEMaP 0.7031 → **0.7037**, ARI 0.4093 → **0.4135**, 0 duplicates) while whole-suite host `VmHWM` drops 3.60× (6,100 → **1,693 MiB**).
+- **Verification:** 857/857 L4 GPU tests pass (42/42 files, 3 skipped, 0 failed), 477/477 clean-sdist CPU tests pass (Python 3.12 + `numba 0.68.1`, 354 skipped, 0 failed) with exact 0.0 T=1/4/8 CPU determinism and bit-exact 2-D/3-D CPU parity vs. 0.23.0, all 5 mandatory null classes return 0 false unrolls, and open non-derived statistical constants remain unchanged at 9 (`docs/design-constants.md`).
+
 ## 0.23.0 — 2026-12-26
 
 ### Added & Improved

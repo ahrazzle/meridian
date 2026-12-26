@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import ctypes
 
-import torch
+from . import _arrays as xp
 
+from ._cuda import capacity
 from ._opt_cuda import _launch_ex
 
 _CACHE = 1 << 23       # features of a part of X that is read again and again: they fit into the cache of a GPU
@@ -34,37 +35,38 @@ extern "C" __global__ void row_products(const float* __restrict__ x, const float
     const int M, const int N, const int k, const int first, const int D, const int at, const int to, const long long down, const long long across) {
     __shared__ float u[K + 1][WIDE], h[K];
     const int i = blockIdx.x, me = threadIdx.x, all = blockDim.x;
-    const long long* id = ids + (long long)i * K;
-    const float *q = x + (long long)(first + i) * D, *w = weight + (long long)i * K, twice = 2.f / reach[i];
-    float *S = out + (long long)i * K * (K + 1), sum[MINE];
+    const long long* id = ids + (long long)i * k;
+    const float *q = x + (long long)(first + i) * D, *w = weight + (long long)i * k, twice = 2.f / reach[i];
+    float *S = out + (long long)i * k * (k + 1), sum[MINE];
     int left[MINE], right[MINE], mine = 0;
-    for (int a = 0, p = 0; a < K; ++a) for (int e = 0; e <= a + 1; ++e, ++p) if (p % all == me) { left[mine] = a; right[mine] = e > a ? K : e; sum[mine] = at ? S[a * (K + 1) + right[mine]] : 0.f; ++mine; }
-    if (me < K) h[me] = sqrtf(w[me]);
+    for (int a = 0, p = 0; a < k; ++a) for (int e = 0; e <= a + 1; ++e, ++p) if (p % all == me) { left[mine] = a; right[mine] = e > a ? k : e; sum[mine] = at ? S[a * (k + 1) + right[mine]] : 0.f; ++mine; }
+    if (me < k) h[me] = sqrtf(w[me]);
     for (int b = at; b < to; b += WIDE) {
         const int n = to - b < WIDE ? to - b : WIDE;
-        for (int t = me; t < K * n; t += all) {
+        for (int t = me; t < k * n; t += all) {
             const int a = t / n, c = t % n;
             const long long j = id[a];
             u[a][c] = (0.5f * (j < N ? X[j * down + (b - at + c) * across] : x[(j - N) * D + b + c]) - 0.5f * q[b + c]) * twice;
         }
         __syncthreads();
-        for (int c = me; c < n; c += all) { float mean = 0.f; for (int a = 0; a < K; ++a) mean += w[a] * u[a][c]; u[K][c] = -mean; }
+        for (int c = me; c < n; c += all) { float mean = 0.f; for (int a = 0; a < k; ++a) mean += w[a] * u[a][c]; u[k][c] = -mean; }
         __syncthreads();
-        for (int t = me; t < K * n; t += all) { const int a = t / n, c = t % n; u[a][c] = h[a] * (u[a][c] + u[K][c]); }
+        for (int t = me; t < k * n; t += all) { const int a = t / n, c = t % n; u[a][c] = h[a] * (u[a][c] + u[k][c]); }
         __syncthreads();
         for (int p = 0; p < mine; ++p) { const float *A = u[left[p]], *B = u[right[p]]; float s = 0.f; for (int c = 0; c < n; ++c) s += A[c] * B[c]; sum[p] += s; }
         __syncthreads();
     }
-    for (int p = 0; p < mine; ++p) { S[left[p] * (K + 1) + right[p]] = sum[p]; if (right[p] < K) S[right[p] * (K + 1) + left[p]] = sum[p]; }
+    for (int p = 0; p < mine; ++p) { S[left[p] * (k + 1) + right[p]] = sum[p]; if (right[p] < k) S[right[p] * (k + 1) + left[p]] = sum[p]; }
 }
 """
 
 
 def products_source(k: int) -> str:
+    k = capacity(k)
     return f"#define K {k}\n#define WIDE {_WIDE}\n#define MINE {(k * (k + 3) // 2 + 127) // 128}\n" + _PRODUCTS
 
 
-def _run(source: str, name: bytes, x, X, ids, others: tuple, out, sizes: tuple, blocks: int) -> torch.Tensor:
+def _run(source: str, name: bytes, x, X, ids, others: tuple, out, sizes: tuple, blocks: int) -> xp.Tensor:
     x, ids, (N, D) = x.contiguous(), ids.contiguous(), X.shape
     if not x.is_cuda:
         X = X.contiguous()
@@ -81,28 +83,28 @@ def _run(source: str, name: bytes, x, X, ids, others: tuple, out, sizes: tuple, 
     from ._kernels_cpu import run                                                        # a GPU without its bindings: the rows that are needed go to the CPU
     rows, at = ids.unique(return_inverse=True)
     old = rows[rows < N]
-    at = torch.where(at < len(old), at, rows[at] - N + len(old)).cpu()
+    at = xp.where(at < len(old), at, rows[at] - N + len(old)).cpu()
     small, there = X[old].cpu().contiguous(), out.cpu()
     run(name, (x.cpu(), small, at, *(t.cpu() for t in others), there), (sizes[0], len(old), *sizes[2:], D, 0, D, D, 1))
     return out.copy_(there)
 
 
-def distances(x: torch.Tensor, X: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+def distances(x: xp.Tensor, X: xp.Tensor, ids: xp.Tensor) -> xp.Tensor:
     """The distances of every query to the rows ids, exact but for the last rounding to the precision of x."""
     M, k = ids.shape
-    out = x.new_empty((M, k), dtype=torch.float64)
+    out = x.new_empty((M, k), dtype=xp.float64)
     if not out.numel() or not x.shape[1]:
         return out.zero_().to(x.dtype)
     return _run(_DISTANCES, b"row_distances", x, X, ids, (), out, (ctypes.c_longlong(M * k), len(X), k), (M * k + 127) // 128).sqrt_().to(x.dtype)
 
 
-def nearest_first(x: torch.Tensor, X: torch.Tensor, ids: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+def nearest_first(x: xp.Tensor, X: xp.Tensor, ids: xp.Tensor, k: int) -> tuple[xp.Tensor, xp.Tensor]:
     """The k nearest of the rows ids of every query, nearest first, and their distances. Equally near ones stay in the order given."""
     d, at = distances(x, X, ids).sort(dim=1, stable=True)
     return ids.gather(1, at[:, :k]), d[:, :k].contiguous()
 
 
-def products(x: torch.Tensor, X: torch.Tensor, ids: torch.Tensor, weight: torch.Tensor, reach: torch.Tensor, first: int = 0) -> torch.Tensor:
+def products(x: xp.Tensor, X: xp.Tensor, ids: xp.Tensor, weight: xp.Tensor, reach: xp.Tensor, first: int = 0) -> xp.Tensor:
     """For the queries from `first` on: the features of the k rows ids, less their weighted mean and times the root of their weight, multiplied with each other and, last,
     with those of the query less the mean; in units of reach. (rows, k, k + 1)."""
     M, k = ids.shape

@@ -1,4 +1,4 @@
-"""Range-screened, exact within-list nearest neighbours for the CUDA fit.
+"""Range-screened, exact within-list nearest neighbours for CUDA.
 
 Approximate bytes serve only as lower and upper bounds. Every possible winner
 is scored by direct squared differences in double; the only approximation in
@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import math
 
-import torch
+from . import _arrays as xp
 
 from ._affine import AffineRows
 from ._stream import Rows
-from ._graph_cuda import MAX_SHELL, _FIRST_LISTS, _squared_distances, ListSearch, _fit_centers, probe_knn
+from ._graph_cuda import MAX_SHELL, _FIRST_LISTS, _squared_distances, _SEARCH, ListSearch, _fit_centers, probe_knn
 from ._opt_cuda import _launch_ex
 
 
@@ -101,12 +101,12 @@ __device__ __forceinline__ void product(int* v, int2 a, int2 b, int2 x) {
 
 """
 
-_SRC = _BYTES + r"""
+_SCREEN = _BYTES + r"""
 // Four lanes per query; each stripe below contains distinct candidate
 // rows. Its smallest upper bound witnesses one real neighbour. The kth
 // smallest finite bound therefore covers at least k different neighbours.
 extern "C" __global__ void witness(const int2* z, const float4* meta, const int* rows,
-        const int4* tasks, float* upper, int first, int chunks) {
+        const int4* tasks, float* upper, const int2* query, const float4* bounds, int first, int chunks) {
     int w = threadIdx.x/32, lane = threadIdx.x%32, group = lane/4, sub = lane%4;
     int4 task = tasks[blockIdx.x];
     int q[2];
@@ -115,8 +115,8 @@ extern "C" __global__ void witness(const int2* z, const float4* meta, const int*
     #pragma unroll
     for (int m=0; m<2; ++m) {
         int i = task.x + group + 8*m;
-        q[m] = i < task.y ? first + rows[i] : -1;
-        x[m] = meta[max(0, q[m])];
+        q[m] = i < task.y ? max(0, first) + rows[i] : -1;
+        x[m] = bounds[max(0, q[m])];
         x[m].y = __fdiv_ru(x[m].y, x[m].x);
         x[m].w = __fdiv_ru(1.f, x[m].x);
         #pragma unroll
@@ -125,8 +125,8 @@ extern "C" __global__ void witness(const int2* z, const float4* meta, const int*
     for (int j=(task.z & -8) + w*COLUMNS; j<task.w; j+=blockDim.x) {
         int d[4][4] = {};
         for (int t=0; t<chunks; ++t) {
-            int2 a = z[address(max(q[0],0), t, sub, chunks)];
-            int2 b = z[address(max(q[1],0), t, sub, chunks)];
+            int2 a = query[address(max(q[0],0), t, sub, chunks)];
+            int2 b = query[address(max(q[1],0), t, sub, chunks)];
             #pragma unroll
             for (int c=0; c<4; ++c) {
                 int r = min(j+c*8+group, task.w-1);
@@ -147,7 +147,7 @@ extern "C" __global__ void witness(const int2* z, const float4* meta, const int*
                               __fmaf_ru(x[m].z, y.x, -__int2float_rd(d[c][2*m+u])));
                     float v = __fmul_ru(__fmul_ru(2.f*h, y.w), x[m].w);
                     float ub = __fadd_ru(__fsqrt_ru(v), __fadd_ru(y.y, x[m].y));
-                    if (r < task.w && r >= task.z && r != q[m])
+                    if (r < task.w && r >= task.z && (first < 0 || r != q[m]))
                         best[m][2*c+u] = fminf(best[m][2*c+u], ub);
                 }
             }
@@ -155,7 +155,7 @@ extern "C" __global__ void witness(const int2* z, const float4* meta, const int*
     }
     #pragma unroll
     for (int m=0; m<2; ++m) if (q[m]>=0) {
-        long long a = (long long)(q[m]-first)*blockDim.x + w*COLUMNS + sub*8;
+        long long a = (long long)(q[m]-max(0, first))*blockDim.x + w*COLUMNS + sub*8;
         #pragma unroll
         for (int b=0; b<8; ++b) upper[a+b] = best[m][b];
     }
@@ -255,15 +255,36 @@ extern "C" __global__ void screen(
                     }
                 }
             }
+            // Claim one consecutive slice per nonempty warp. All writes to
+            // this buffer are later ordered by exact distance and row id.
+            unsigned any=0;
             #pragma unroll
-            for (int m=0; m<2*M; ++m) if(mask[m]) {
-                unsigned v=mask[m]; int i=q[m];
-                atomicAdd(counts+i,__popc(v));
-                while (v) {
-                    int b=__ffs(v)-1;v&=v-1;
-                    int r=j+4*(b&-2)+sub*2+(b&1);
-                    unsigned long long slot=atomicAdd(next,1ull);
-                    if(slot<capacity)hits[slot]=make_int2(i,r);
+            for (int m=0; m<2*M; ++m) any |= mask[m];
+            if (__any_sync(FULL, any)) {
+                int size=0;
+                #pragma unroll
+                for (int m=0; m<2*M; ++m) if (mask[m]) {
+                    int count=__popc(mask[m]);
+                    atomicAdd(counts+q[m], count);
+                    size+=count;
+                }
+                int stop=size;
+                #pragma unroll
+                for (int gap=1; gap<32; gap*=2) {
+                    int earlier=__shfl_up_sync(FULL,stop,gap);
+                    if(lane>=gap)stop+=earlier;
+                }
+                unsigned long long slot=lane==31 ? atomicAdd(next,(unsigned long long)stop) : 0;
+                slot=__shfl_sync(FULL,slot,31)+stop-size;
+                #pragma unroll
+                for (int m=0; m<2*M; ++m) {
+                    unsigned v=mask[m];
+                    while(v) {
+                        int b=__ffs(v)-1;v&=v-1;
+                        int r=j+4*(b&-2)+sub*2+(b&1);
+                        if(slot<capacity) hits[slot]=make_int2(q[m],r);
+                        ++slot;
+                    }
                 }
             }
         }
@@ -272,6 +293,11 @@ extern "C" __global__ void screen(
     }
 }
 
+"""
+
+_OUTWARD = r"""
+constexpr unsigned FULL = 0xffffffffu;
+
 // One extra float ulp covers any change of ordering inside the much
 // narrower double accumulation interval (at most 2^17 coordinates).
 __device__ __forceinline__ float outward(double d) {
@@ -279,6 +305,9 @@ __device__ __forceinline__ float outward(double d) {
     return isfinite(r) ? __uint_as_float(__float_as_uint(r)+1) : r;
 }
 
+"""
+
+_MERGE = _OUTWARD + r"""
 constexpr int L = ORDER_SIZE;
 struct Hit {
     double d;
@@ -333,10 +362,13 @@ extern "C" __global__ void merge(
         }
         // Descending batch against ascending prefix: the smaller half of
         // their bitonic concatenation still contains every possible winner.
-        #pragma unroll
+        // Keep every sorting-network comparator but emit the inner
+        // butterfly once. Its strides must be constants for register
+        // indexing. Fully unrolling both loops bloats the widest shell.
+        #pragma unroll 1
         for (int t=2; t<=L*32; t*=2) {
             #pragma unroll
-            for (int j=t/2; j>0; j/=2) swap_stage(v, j, t, lane, false);
+            for (int j=L*16; j>0; j/=2) if (j<t) swap_stage(v, j, t, lane, false);
         }
         #pragma unroll
         for (int p=0; p<L; ++p) best[p] = best[p].choose(v[p], true);
@@ -351,6 +383,9 @@ extern "C" __global__ void merge(
     }
 }
 
+"""
+
+_DISTANCE = _OUTWARD + r"""
 __device__ __forceinline__ float value(const void* x, const double* shift,
         const double* factor, long long off, int col) {
     if (!shift) return ((const float*)x)[off+col];
@@ -412,23 +447,25 @@ _COL_TILES = 8
 _CACHE_BLOCKS = (48 << 10) // (2 * _COL_TILES * 8 * 32)
 
 
-def supported(n: int, d: int, device: torch.device) -> bool:
+def supported(n: int, d: int, device: xp.device) -> bool:
     """Hardware instruction and indexing limits, including signed dot products."""
     padded = (d + 63) // 64 * 64
-    return (torch.cuda.get_device_capability(device)[0] >= 8
+    return (xp.cuda.get_device_capability(device)[0] >= 8
             and 0 < d and padded * 128**2 < 1 << 31 and n <= (1 << 31) - 256)
 
 
-def screen_fast(n: int, d: int, device: torch.device, *, streamed: bool = False) -> bool:
+def screen_fast(n: int, d: int, device: xp.device, *, streamed: bool = False) -> bool:
     """Use the int8-MMA candidate screen when its 128-row coded tile fits the 128 KiB SMEM/L1 budget.
 
     Above padded > 1024 bytes per row (128 * padded > 128 KiB), exact scalar dot-product
     verification spills L1 and loses to cuBLAS Tensor-Core GEMM (`probe_knn`) for in-core inputs.
-    Streamed out-of-core inputs (`Rows`) always use the screen path whenever `supported()` holds.
+    The native driver has no such GEMM. Keep the certified screen and
+    the direct double ranking on it, as on streamed input, through the
+    full signed-accumulation domain.
     """
     if not supported(n, d, device):
         return False
-    if streamed:
+    if streamed or xp.native():
         return True
     padded = (d + 63) // 64 * 64
     return 128 * padded <= 1 << 17
@@ -485,9 +522,32 @@ extern "C" __global__ void order(const float* scores, short* tab, int n, int k) 
     }
     __syncthreads();
     if(used>SPACE) {
-        // Counts alone cannot certify a winner after a spill. Signal a
-        // complete replay of this row, never commit a partial result.
-        if(!t)dst[0]=-1;
+        // Keep each lane's true minimum. After emitting the global winner,
+        // only the winning lane may need a new minimum. All columns stay
+        // eligible even when the compacted set overflowed shared memory.
+        for(int p=0;p<k;p++) {
+            Key low=first;
+            #pragma unroll
+            for(int s=16;s>0;s/=2)low=min(low,__shfl_xor_sync(0xffffffffu,low,s));
+            if(!(t%32))compact[t/32]=low;
+            __syncthreads();
+            if(!t){
+                Key best=compact[0];
+                #pragma unroll
+                for(int a=1;a<LANES/32;a++)best=min(best,compact[a]);
+                cutoff=best;
+                dst[p]=(short)best;
+            }
+            __syncthreads();
+            Key best=cutoff;
+            if(first==best) {
+                first=~Key(0);
+                for(int j=t;j<n;j+=LANES) {
+                    Key h=rank_key(src[j],j);
+                    if(h>best)first=min(first,h);
+                }
+            }
+        }
         return;
     }
     for(int j=t;j<used;j+=LANES) {
@@ -497,43 +557,76 @@ extern "C" __global__ void order(const float* scores, short* tab, int n, int k) 
         if(pos<k)dst[pos]=(short)h;
     }
 }
+
+// Stable sort has already grouped the query slots. Find disjoint ranges
+// of equal labels, then prefix-sum their tile counts. No per-slot repeated
+// lengths, intermediate 64-bit lists, gathers or atomic row reordering.
+__device__ __forceinline__ int lower(const short* labels,int n,int value) {
+    int first=0;
+    while(first<n) {
+        int mid=first+(n-first)/2;
+        if(labels[mid]<value)first=mid+1;else n=mid;
+    }
+    return first;
+}
+extern "C" __global__ void ranges(const short* label, const long long* perm,
+        int* rows, int* lists, int2* span, int* count, int n, int w, int m, int tile) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<n){rows[i]=int(perm[i])/w;lists[i]=label[i];}
+    if(i<m){
+        int a=lower(label,n,i), b=lower(label,n,i+1);
+        span[i]=make_int2(a,b);
+        count[i]=(b-a+tile-1)/tile;
+    }
+}
+extern "C" __global__ void descriptors(const int2* span, const int* count,
+        const int* ends, int4* work, int m, int tile) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=m)return;
+    int base=i?count[i-1]:0;
+    for(int j=base;j<count[i];j++)
+        work[j]=make_int4(span[i].x+(j-base)*tile,span[i].y,ends[i],ends[i+1]);
+}
 """
 
 
 def _ranked(d2, start, stop):
     """Same lexicographic ordering at every doubling, including boundary ties."""
     # The register sort witnesses one center from each lane; use a
-    # stable sort for larger panels or a row whose survivors did not fit.
+    # stable sort only for a panel broader than this tile.
     if stop > 128:
         return d2.argsort(dim=1, stable=True)[:, start:stop].short()
-    result = torch.empty((len(d2), stop), dtype=torch.int16, device=d2.device)
+    result = xp.empty((len(d2), stop), dtype=xp.int16, device=d2.device)
     if not _launch_ex(_RANK, b"order", (d2.contiguous(), result), (d2.shape[1], stop), len(d2), 128):
         raise RuntimeError("CUDA kernel launch failed")
-    redo = (result[:, 0] < 0).nonzero().flatten()
-    if len(redo):
-        result[redo] = d2[redo].argsort(dim=1, stable=True)[:, :stop].short()
     return result[:, start:]
 
 
 def _tile(X, a, b):
     rows = X[a:b]
     pad = (-X.shape[1]) % 64
-    return torch.nn.functional.pad(rows, (0, pad)) if pad else rows
+    return xp.nn.functional.pad(rows, (0, pad)) if pad else rows
 
 
 def _tasks(tab, ends, tile):
     """For each visited list: ranges of queries and the list's reference range."""
-    w = tab.shape[1]
+    count, width, m = tab.numel(), tab.shape[1], len(ends) - 1
+    if (not 0 < count < (1 << 31) - 256 or not 0 < m <= (1 << 15)
+            or tab.dtype != xp.int16 or ends.dtype != xp.int32 or not ends.is_contiguous()):
+        raise ValueError("Invalid inverted list layout")
     labels, perm = tab.flatten().sort(stable=True)
-    rows = torch.div(perm, w, rounding_mode="floor").int()
-    del perm
-    size = torch.bincount(labels.long(), minlength=len(ends)-1)
-    count = (size + tile - 1) // tile
-    start = size.cumsum(0) - size
-    lists = torch.repeat_interleave(count)
-    offset = torch.arange(len(lists), device=tab.device) - (count.cumsum(0)-count)[lists]
-    work = torch.stack((start[lists] + offset*tile, (start+size)[lists], ends[lists], ends[lists+1]), 1)
-    return rows, labels.int(), work.int()
+    opts = dict(device=tab.device, dtype=xp.int32)
+    rows, lists = xp.empty(count, **opts), xp.empty(count, **opts)
+    span, tasks = xp.empty((m, 2), **opts), xp.empty(m, **opts)
+    args = labels, perm, rows, lists, span, tasks
+    if not _launch_ex(_RANK, b"ranges", args, (count, width, m, tile), (max(count, m)+255)//256, 256):
+        raise RuntimeError("CUDA kernel launch failed")
+    offsets = tasks.cumsum(0, dtype=xp.int32)
+    work = xp.empty((int(offsets[-1]), 4), **opts)
+    args = span, offsets, ends, work
+    if not _launch_ex(_RANK, b"descriptors", args, (m, tile), (m+255)//256, 256):
+        raise RuntimeError("CUDA kernel launch failed")
+    return rows, lists, work
 
 
 class _Order:
@@ -549,7 +642,7 @@ class _Order:
             self.width = min(len(centers), max(self.width, 2*_FIRST_LISTS - 1))
         self.start, self.stop = 0, min(self.width, 2*_FIRST_LISTS - 1)
         tab = self._make(self.start, self.stop)
-        labels = tab[:, 0].to(device=X.device, dtype=torch.int64)
+        labels = tab[:, 0].to(device=X.device, dtype=xp.int64)
         self.order = labels.argsort(stable=True)
         self.labels = labels[self.order]
         self.panel = self._sort(tab)
@@ -570,7 +663,7 @@ class _Order:
         # Distance evaluation always visits the same rows in the same block
         # shapes, even after sorting. No boundary can be counted twice.
         X, C = self.X, self.centers
-        tab = torch.empty((len(X), stop-start), device=X.device if self.pool is None else "cpu", dtype=torch.int16)
+        tab = xp.empty((len(X), stop-start), device=X.device if self.pool is None else "cpu", dtype=xp.int16)
         if undo is None:
             for a, d2 in _squared_distances(X, C):
                 tab[a:a+len(d2)] = _ranked(d2, start, stop)
@@ -590,10 +683,22 @@ class _Order:
         return self.panel[:, start-self.start:min(goal, self.stop)-self.start]
 
 
+def _screen_source(chunks):
+    return (_SCREEN.replace("ROW_TILES", str(_ROW_TILES))
+                   .replace("COL_TILES", str(_COL_TILES)).replace("THREADS", str(_WARPS*32))
+                   .replace("CACHE_BLOCKS", str(min(chunks, _CACHE_BLOCKS))))
+
+
+def _merge_source(k):
+    width = max(1, (1 << (k-1).bit_length()) // 32)
+    return _MERGE.replace("ORDER_SIZE", str(width))
+
+
 class _Join:
     """One workspace for all list doublings. Only neighbour ids persist."""
 
-    def __init__(self, plan, k):
+    def __init__(self, plan, k, *, self_join=True):
+        self.self_join = self_join
         self.X, self.k = plan.X, k
         n, d = self.X.shape
         dev = self.X.device
@@ -601,14 +706,14 @@ class _Join:
         self.chunks = 2*((d+63)//64)
         self.pitch = self.chunks*32
         self.rows = min(_ROWS, max(1, _QUERY_BYTES // (4*self.pitch)))
-        self.search = ListSearch(self.X, plan.labels, plan.centers, len(plan.centers))
-        self.centers = torch.nn.functional.pad(plan.centers, (0, self.pitch-d))
+        self.search = ListSearch(self.X, plan.labels, plan.centers, len(plan.centers)) if self_join else plan
+        self.centers = xp.nn.functional.pad(plan.centers.contiguous(), (0, self.pitch-d))
         self.data = ((self.X.raw, self.X.shift, self.X.factor) if isinstance(self.X, AffineRows)
                      else (self.X, None, None))
-        width = max(1, (1 << (k-1).bit_length()) // 32)
-        self.source = (_SRC.replace("ORDER_SIZE", str(width)).replace("ROW_TILES", str(_ROW_TILES))
-                       .replace("COL_TILES", str(_COL_TILES)).replace("THREADS", str(_WARPS*32))
-                       .replace("CACHE_BLOCKS", str(min(self.chunks, _CACHE_BLOCKS))))
+        # Keep only local register tile dimensions in each translation unit.
+        work = _screen_source(self.chunks)
+        self.sources = {b"screen": work, b"encode": work, b"witness": work,
+                        b"merge": _merge_source(k), b"distance": _DISTANCE, b"selected": _SEARCH}
         # A prefetched tile includes the padding past the last row.
         # Initialize it; only rows in the task's range may be emitted.
         self.code, self.meta = self.allocate(n + 8*_COL_TILES)
@@ -616,22 +721,25 @@ class _Join:
         self.meta[n:].zero_()
         for a in range(0, n, self.rows):
             b = min(a+self.rows, n)
-            self.encode(_tile(self.X, a, b), None, plan.labels[a:b].int(), None, self.code, self.meta, a)
+            self.encode(_tile(self.X, a, b).contiguous(), None, plan.labels[a:b].int().contiguous(),
+                        None, self.code, self.meta, a)
         capacity = min(_HITS, n*k)
-        self.hits = torch.empty((capacity, 2), dtype=torch.int32, device=dev)
+        self.hits = xp.empty((capacity, 2), dtype=xp.int32, device=dev)
+        if not self_join:
+            return
         self.pool = plan.pool
         if self.pool is None:
-            self.ids = torch.full((n, k), -1, dtype=torch.int32, device=dev)
+            self.ids = xp.full((n, k), -1, dtype=xp.int32, device=dev)
         else:
-            self.ids = self.pool.host((n, k), torch.int32)
+            self.ids = self.pool.host((n, k), xp.int32)
 
     def run(self, name, tensors, scalars, blocks, threads=128):
-        if not _launch_ex(self.source, name, tensors, scalars, blocks, threads):
+        if not _launch_ex(self.sources[name], name, tensors, scalars, blocks, threads):
             raise RuntimeError("CUDA kernel launch failed")
 
     def allocate(self, n):
-        code = torch.empty((n+(-n)%8, self.pitch), dtype=torch.int8, device=self.X.device)
-        return code, torch.empty((n, 4), dtype=torch.float32, device=self.X.device)
+        code = xp.empty((n+(-n)%8, self.pitch), dtype=xp.int8, device=self.X.device)
+        return code, xp.empty((n, 4), dtype=xp.float32, device=self.X.device)
 
     def encode(self, q, rows, labels, radius, code, meta, first):
         n = len(labels)
@@ -642,13 +750,22 @@ class _Join:
         self.run(b"distance", (q, *self.data, hits, ends, step, scores, ids, radius, out),
                  (ids.numel(), self.k, self.X.shape[1], self.pitch, first, len(q)), (ids.numel()+3)//4)
 
-    def witness(self, tab, first):
-        rows, _, work = _tasks(tab[:, :1], self.search.ends, 16)
+    def witness(self, tab, first, q):
+        owner = tab[:, :1]
+        rows, _, work = _tasks(owner, self.search.ends, 16)
+        # A fitted row already has a code about its first center. New
+        # rows have no self to exclude; encode them in that same frame.
+        code, meta = self.code, self.meta
+        if not self.self_join:
+            code, meta = self.allocate(len(q))
+            self.encode(q, None, owner.flatten().int().contiguous(), None, code, meta, 0)
+            first = -1
         slots = 256                          # one stripe per lane of a block; k never exceeds its width
-        upper = torch.empty((len(tab), slots), dtype=torch.float32, device=tab.device)
-        self.run(b"witness", (self.code, self.meta, rows, work, upper), (first, self.chunks), len(work), slots)
+        upper = xp.empty((len(tab), slots), dtype=xp.float32, device=tab.device)
+        self.run(b"witness", (self.code, self.meta, rows, work, upper, code, meta),
+                 (first, self.chunks), len(work), slots)
         kth = upper.kthvalue(self.k, 1).values
-        return torch.nextafter(kth, torch.full_like(kth, float("inf")))
+        return xp.nextafter(kth, xp.full_like(kth, float("inf")))
 
     def merge(self, a, q, tab, ids, ds, radius, lower=0, upper=None):
         n = len(ids)
@@ -659,10 +776,14 @@ class _Join:
             work[:, 3].clamp_max_(upper)
         code, meta = self.allocate(len(rows))
         self.encode(q, rows, labels, radius, code, meta, 0)
-        count = torch.zeros(n, device=q.device, dtype=torch.int32)
-        position = torch.zeros(1, device=q.device, dtype=torch.int64)
+        count = xp.zeros(n, device=q.device, dtype=xp.int32)
+        position = xp.zeros(1, device=q.device, dtype=xp.int64)
+        # Fitted indices start at a; new queries occupy [-n, 0), so
+        # no reference can be their self-match. Even after a retry the
+        # full range of n query indices fits the signed screen offset.
+        offset = a if self.self_join else -n
         self.run(b"screen", (self.code, self.meta, code, meta, rows, work, count, self.hits, position),
-                 (len(self.hits), a, self.chunks), len(work), _WARPS*32)
+                 (len(self.hits), offset, self.chunks), len(work), _WARPS*32)
         del rows, labels, work, code, meta
         length = int(position)
         if not length:
@@ -679,30 +800,39 @@ class _Join:
                 self.merge(a, q, tab, ids, ds, radius, lower, mid)
                 self.merge(a, q, tab, ids, ds, radius, mid, upper)
             return
-        ends = count.cumsum(0, dtype=torch.int32)
-        exact = torch.empty(length, dtype=torch.float64, device=q.device)
-        key = torch.empty(length, dtype=torch.int32, device=q.device)
-        self.distance(q, key, a, scores=exact, hits=self.hits, ends=ends, step=count.zero_())
+        ends = count.cumsum(0, dtype=xp.int32)
+        exact = xp.empty(length, dtype=xp.float64, device=q.device)
+        key = xp.empty(length, dtype=xp.int32, device=q.device)
+        if self.self_join:
+            self.distance(q, key, a, scores=exact, hits=self.hits, ends=ends, step=count.zero_())
+        else:
+            # Query ranks use the page scan's serial double accumulation,
+            # not the fitted graph's warp reduction.
+            self.run(b"selected", (self.X, q, self.hits, ends, count.zero_(), exact, key),
+                     (length, self.X.stride(1), self.X.shape[1], self.pitch), (length+127)//128)
         self.run(b"merge", (exact, key, ends, ds, ids, radius), (n, self.k), (n+3)//4)
 
-    def visit(self, start, table, *, record_first=False):
+    def visit(self, start, table, *, record_first=False, queries=None):
         # Tighten the witnesses after successively larger prefixes. Changing
         # how many lists to merge at once affects work only, never the probe
         # budget or which candidates can enter the nearest k.
         early, parts = [], []
-        for a in range(0, len(self.X), self.rows):
-            b = min(len(self.X), a+self.rows)
-            if self.pool is not None and not start:
-                ids = torch.full((b-a, self.k), -1, device=self.X.device, dtype=torch.int32)
+        source = self.X if self.self_join else queries
+        if not self.self_join:
+            self.ids = xp.full((len(source), self.k), -1, device=source.device, dtype=xp.int32)
+        for a in range(0, len(source), self.rows):
+            b = min(len(source), a+self.rows)
+            if self.self_join and self.pool is not None and not start:
+                ids = xp.full((b-a, self.k), -1, device=self.X.device, dtype=xp.int32)
             else:
                 ids = self.ids[a:b]
-            q = _tile(self.X, a, b)
-            ds = torch.empty_like(ids, dtype=torch.float64)
+            q = _tile(source, a, b).contiguous()
+            ds = xp.empty_like(ids, dtype=xp.float64)
             if not start:
                 ds.fill_(float("inf"))
-                radius = self.witness(table[a:b, :1].to(q.device), a)
+                radius = self.witness(table[a:b, :1].to(q.device), a, q)
             else:
-                radius = torch.empty(b-a, device=q.device, dtype=torch.float32)
+                radius = xp.empty(b-a, device=q.device, dtype=xp.float32)
                 self.distance(q, ids, a, scores=ds, radius=radius)
             capacity = max(1, _QUERY_BYTES // ((b-a)*(self.pitch + 16)))
             end = start + table.shape[1]
@@ -716,25 +846,29 @@ class _Join:
                 self.merge(a, q, t, ids, ds, radius)
                 lo = hi
                 if record_first and lo == _FIRST_LISTS:
-                    early.append(ds.sqrt().float().sum(dtype=torch.float64))
-            parts.append(ds.sqrt().float().sum(dtype=torch.float64))
+                    early.append(ds.sqrt().float().sum(dtype=xp.float64))
+            if not self.self_join:
+                continue
+            parts.append(ds.sqrt().float().sum(dtype=xp.float64))
             if self.pool is not None:
                 self.ids.host[a:b].copy_(ids, non_blocking=True)
+        if not self.self_join:
+            return self.ids.long()
         denom = len(self.X)*self.k
-        return float(torch.stack(parts).sum()) / denom, float(torch.stack(early).sum()) / denom if early else None
+        return float(xp.stack(parts).sum()) / denom, float(xp.stack(early).sum()) / denom if early else None
 
     def output(self):
         del self.code, self.meta, self.hits
         if self.pool is None:
-            d = torch.empty_like(self.ids, dtype=torch.float32)
+            d = xp.empty_like(self.ids, dtype=xp.float32)
         else:
-            d = self.pool.host(self.ids.shape, torch.float32)
-        valid = torch.ones((), device=self.X.device, dtype=torch.bool)
+            d = self.pool.host(self.ids.shape, xp.float32)
+        valid = xp.ones((), device=self.X.device, dtype=xp.bool)
         for a in range(0, len(self.X), self.rows):
             b = min(a+self.rows, len(self.X))
             ids = self.ids[a:b]
             valid.logical_and_(ids.min() >= 0)
-            dst = d[a:b] if self.pool is None else torch.empty_like(ids, dtype=torch.float32)
+            dst = d[a:b] if self.pool is None else xp.empty_like(ids, dtype=xp.float32)
             self.distance(_tile(self.X, a, b), ids, a, out=dst)
             if self.pool is not None:
                 d.host[a:b].copy_(dst, non_blocking=True)
@@ -743,7 +877,26 @@ class _Join:
         return self.ids, d
 
 
-@torch.no_grad()
+def query_knn(search, q, tab, k):
+    """Rebuild disposable reference codes only for dense query batches.
+
+    Below one 16-row MMA fragment per list on average, reading the
+    original pages directly avoids the extra scan of the whole reference.
+    """
+    x = search.X
+    if (tab.numel() < 16*len(search.centers) or not 0 < k <= MAX_SHELL
+            or x.stride(0) != 1 or x.dtype != xp.float32 or q.dtype != x.dtype
+            or not supported(*x.shape, x.device)):
+        return None
+    try:
+        join = _Join(search, k, self_join=False)
+        return join.visit(0, tab, queries=q)
+    except xp.cuda.OutOfMemoryError:
+        # Optional codes do not affect the reference or the page search.
+        return None
+
+
+@xp.no_grad()
 def fit_knn(X, k, *, seed, plan=None):
     """Like probe_knn, with integer bounds on devices with signed byte MMA."""
     if not 1 <= k <= min(MAX_SHELL, len(X) - 1):
@@ -773,7 +926,7 @@ def fit_knn(X, k, *, seed, plan=None):
     return plan.order, idx, dist, plan.labels, search.search
 
 
-@torch.no_grad()
+@xp.no_grad()
 def fit_graph(X, shell, local, seed):
     """Share the row order; never keep both search workspaces resident."""
     from ._far_links import FarLinks

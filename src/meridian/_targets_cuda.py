@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 
-import torch
+from . import _arrays as xp
 
 from ._opt_cuda import _launch_ex
 from ._population import _normalize_b_rows, compute_patch_moments_x
@@ -150,17 +150,39 @@ extern "C" __global__ void changes(const float2* __restrict__ A, const float2* _
 """
 
 
+def _code_blocks(row, size):
+    """Byte width of each consecutive 256-row CUDA block, padded to words."""
+    width = xp.zeros((len(row) + 255) // 256 * 256, device=row.device, dtype=xp.int32)
+    width[:len(row)] = xp.where(row >= 0, size[row.clamp_min(0).long()], 0)
+    return ((width.view(-1, 256).amax(1).long() + 3) // 4) * (256 * 4)
+
+
+def code_bytes(levels, n, patches):
+    """Budget all encoded levels; patches of zero mass can only reduce it."""
+    needed = 0
+    for level in levels:
+        if not level["n_comp"]:
+            continue
+        row, patch = level["cp"], level["cl"]
+        if row is None:
+            needed += ((n + 255) // 256 * 256) * ((patches + 3) // 4 * 4)
+        else:
+            size = xp.bincount(patch[patch >= 0], minlength=int(level["n_comp"]))
+            needed += int(_code_blocks(row, size).sum())
+    return needed
+
+
 class PatchTargets:
     """Standardised targets of every level of the global-order hierarchy, built once and reused in every epoch."""
 
-    @torch.no_grad()
+    @xp.no_grad()
     def __init__(self, X, lm_idx, B_vals, L, w_iso, levels, D_init=None, alpha_pt=None, b2=1.0, block=1 << 22):
         from ._stream import Rows
         self.pool = X.pool if isinstance(X, Rows) else None
         self.N, self.L, self.b2, self.root = len(X), int(L), float(b2), 1.0
         self.is_cuda = X.device.type == "cuda"
         step = max(1, block // self.L)
-        self.sums = None if self.is_cuda else torch.empty((self.N, 4), device=X.device)
+        self.sums = None if self.is_cuda else xp.empty((self.N, 4), device=X.device)
         dist, q = self._input_distances(X, lm_idx, B_vals, float(w_iso), D_init, alpha_pt, step)
         self.levels = [self._encode(dist, q, lv, step) for lv in levels if lv["n_comp"] > 0]
 
@@ -180,16 +202,23 @@ class PatchTargets:
         _addmm = _mm = None
         if not self.is_cuda:
             from ._cpu import addmm_bt as _addmm, mm_bt as _mm
+
+        def radius(x):
+            if xp.native() and x.is_cuda and x.dtype == xp.float32:
+                from ._native.products import center_distances
+                return center_distances(x, zc, x.square().sum(1), z2, kind="target")
+            if _addmm is not None:
+                return _addmm(z2, x, zc, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_()
+            return xp.addmm(z2, x, zc.T, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_()
+
         if D_init is None or alpha_pt is None:
             def dist(a):
                 x = X[a:a + step] - mu
-                if _addmm is None:
-                    return torch.addmm(z2, x, zc.T, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_(), 1.0 - w_iso
-                return _addmm(z2, x, zc, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_(), 1.0 - w_iso
+                return radius(x), 1.0 - w_iso
             return dist, q
         idx, B = lm_idx.long(), _normalize_b_rows(B_vals)
-        qs = torch.where(q > 0.0, q, torch.ones_like(q))
-        P = torch.zeros(L * L, device=dev, dtype=torch.float64)
+        qs = xp.where(q > 0.0, q, xp.ones_like(q))
+        P = xp.zeros(L * L, device=dev, dtype=xp.float64)
         for a in range(0, N, step):
             i, b = idx[a:a + step], B[a:a + step]
             P.index_add_(0, (i[:, :, None] * L + i[:, None]).reshape(-1), (b[:, :, None] * b[:, None] / N).reshape(-1))
@@ -197,15 +226,12 @@ class PatchTargets:
             d2 = (D_init.double().square() @ (P.view(L, L) / qs[:, None]).T).contiguous()
         else:
             d2 = _mm(D_init.double().square(), (P.view(L, L) / qs[:, None]).contiguous()).contiguous()
-        a_patch = torch.zeros(L, device=dev, dtype=torch.float64).index_add_(0, idx.reshape(-1), (B / N * alpha_pt.double()[:, None]).reshape(-1)) / qs
+        a_patch = xp.zeros(L, device=dev, dtype=xp.float64).index_add_(0, idx.reshape(-1), (B / N * alpha_pt.double()[:, None]).reshape(-1)) / qs
 
         def dist(a):
             x = X[a:a + step] - mu
-            if _addmm is None:
-                A = torch.addmm(z2, x, zc.T, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_()
-            else:
-                A = _addmm(z2, x, zc, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_()
-            G = torch.zeros_like(A)
+            A = radius(x)
+            G = xp.zeros_like(A)
             for s in range(idx.shape[1]):
                 G.add_((d2[idx[a:a + step, s]] * B[a:a + step, s:s + 1]).float())
             mix = (0.5 * (alpha_pt[a:a + step].double()[:, None] + a_patch[None])).float()
@@ -213,28 +239,28 @@ class PatchTargets:
         return dist, q
 
     def _encode(self, dist, q, lv, step):
-        N, L, nc, dev, f64 = self.N, self.L, int(lv["n_comp"]), q.device, torch.float64
-        row = torch.zeros(N, device=dev, dtype=torch.int32) if lv["cp"] is None else lv["cp"]
-        patch = torch.zeros(L, device=dev, dtype=torch.int32) if lv["cl"] is None else lv["cl"]
-        patch = torch.where((q > 0.0) & (patch >= 0), patch, torch.full_like(patch, -2)).contiguous()
+        N, L, nc, dev, f64 = self.N, self.L, int(lv["n_comp"]), q.device, xp.float64
+        row = xp.zeros(N, device=dev, dtype=xp.int32) if lv["cp"] is None else lv["cp"]
+        patch = xp.zeros(L, device=dev, dtype=xp.int32) if lv["cl"] is None else lv["cl"]
+        patch = xp.where((q > 0.0) & (patch >= 0), patch, xp.full_like(patch, -2)).contiguous()
         on = patch >= 0
-        qc = torch.zeros(nc, device=dev, dtype=f64).index_add_(0, patch[on].long(), q[on])
-        qn = torch.zeros(L, device=dev, dtype=f64)
+        qc = xp.zeros(nc, device=dev, dtype=f64).index_add_(0, patch[on].long(), q[on])
+        qn = xp.zeros(L, device=dev, dtype=f64)
         qn[on] = q[on] / qc[patch[on].long()]
-        n_row = torch.bincount(row[row >= 0].long(), minlength=nc).double()
+        n_row = xp.bincount(row[row >= 0].long(), minlength=nc).double()
         used = (n_row > 0) & (qc > 0)
 
         if self.is_cuda:
             from ._target_builder import pass_over
             row, patch = row.int().contiguous(), patch.int().contiguous()
             shared = dist, step, row, patch, qn.float().contiguous(), _BINS, _WARP
-            lo = torch.full((nc,), float("inf"), device=dev)
-            hi = torch.zeros(nc, device=dev)
+            lo = xp.full((nc,), float("inf"), device=dev)
+            hi = xp.zeros(nc, device=dev)
             pass_over(*shared, 0, lo=lo, hi=hi)
-            lo = torch.where(used, lo, torch.zeros_like(lo))
+            lo = xp.where(used, lo, xp.zeros_like(lo))
             bounds = lo, _WARP / (hi - lo).clamp_min(1e-12)
-            H = torch.zeros(nc * _BINS, device=dev, dtype=f64)
-            m1, m2 = torch.zeros(nc, device=dev, dtype=f64), torch.zeros(nc, device=dev, dtype=f64)
+            H = xp.zeros(nc * _BINS, device=dev, dtype=f64)
+            m1, m2 = xp.zeros(nc, device=dev, dtype=f64), xp.zeros(nc, device=dev, dtype=f64)
             pass_over(*shared, 1, bounds=bounds, hist=H, totals=(m1, m2))
             n1 = n_row.clamp_min(1.0)
             m1 /= n1
@@ -244,35 +270,33 @@ class PatchTargets:
             sd_rank = (H * ((below - 0.5) * (below - 0.5 + H) + H * H / 3.0)).sum(1).clamp_min(0.0).sqrt()
 
             def inv(sd):
-                return torch.where(sd > 1e-9, 1.0 / sd.clamp_min(1e-9), torch.zeros_like(sd)).float()
+                return xp.where(sd > 1e-9, 1.0 / sd.clamp_min(1e-9), xp.zeros_like(sd)).float()
             i_root, i_rank, m1f, belowf, Hf = inv(sd_root), inv(sd_rank), m1.float(), below.float().view(-1), H.float().view(-1)
             table = belowf, Hf, i_rank, i_root, m1f
-            t1, t2 = torch.zeros(nc, device=dev, dtype=f64), torch.zeros(nc, device=dev, dtype=f64)
-            t_lo, t_hi = torch.full((nc,), float("inf"), device=dev), torch.full((nc,), -float("inf"), device=dev)
+            t1, t2 = xp.zeros(nc, device=dev, dtype=f64), xp.zeros(nc, device=dev, dtype=f64)
+            t_lo, t_hi = xp.full((nc,), float("inf"), device=dev), xp.full((nc,), -float("inf"), device=dev)
             pass_over(*shared, 2, bounds=bounds, table=table, totals=(t1, t2), lo=t_lo, hi=t_hi)
-            t_lo, t_hi = torch.where(used, t_lo, torch.zeros_like(t_lo)), torch.where(used, t_hi, torch.zeros_like(t_hi))
+            t_lo, t_hi = xp.where(used, t_lo, xp.zeros_like(t_lo)), xp.where(used, t_hi, xp.zeros_like(t_hi))
             width = (t_hi - t_lo).clamp_min(1e-12) / 255.0
-            size = torch.bincount(patch[on], minlength=nc)
-            first = torch.zeros(nc + 1, device=dev, dtype=torch.int64)
+            size = xp.bincount(patch[on], minlength=nc)
+            first = xp.zeros(nc + 1, device=dev, dtype=xp.int64)
             first[1:] = size.cumsum(0)
             member = on.nonzero().squeeze(1)
             member = member[patch[member].argsort(stable=True)]
-            slot = torch.zeros(L, device=dev, dtype=torch.int64)
-            slot[member] = torch.arange(len(member), device=dev) - first[patch[member].long()]
-            per_row = torch.zeros((N + 255) // 256 * 256, device=dev, dtype=torch.int32)
-            per_row[:N] = torch.where(row >= 0, size[row.clamp_min(0).long()], 0)
-            per_block = ((per_row.view(-1, 256).amax(1).long() + 3) // 4) * (256 * 4)
+            slot = xp.zeros(L, device=dev, dtype=xp.int64)
+            slot[member] = xp.arange(len(member), device=dev) - first[patch[member].long()]
+            per_block = _code_blocks(row, size)
             base = per_block.cumsum(0) - per_block
             count = int(per_block.sum())
-            code = torch.zeros(count, device=dev, dtype=torch.uint8) if self.pool is None else self.pool.host((count,), torch.uint8)
+            code = xp.zeros(count, device=dev, dtype=xp.uint8) if self.pool is None else self.pool.host((count,), xp.uint8)
             pass_over(*shared, 3, bounds=bounds, table=table, layout=(t_lo, width, slot, base, code))
             t1 /= n1
             i_T = inv((t2 / n1 - t1 * t1).clamp_min(0.0).sqrt()).double()
-            decode = torch.stack([(t_lo - t1) * i_T, width * i_T], 1).float().contiguous()
+            decode = xp.stack([(t_lo - t1) * i_T, width * i_T], 1).float().contiguous()
             weight = None if lv["pt_w"] is None else lv["pt_w"].reshape(-1).contiguous()
-            return {"code": code, "base": base, "row": None if lv["cp"] is None else row, "first": first.to(torch.int32),
-                    "member": member.to(torch.int32), "q": qn.float().contiguous(), "decode": decode, "weight": weight,
-                    "n_row": n1, "nc": nc, "fit": torch.zeros((nc, 3), device=dev), "fresh": False}
+            return {"code": code, "base": base, "row": None if lv["cp"] is None else row, "first": first.to(xp.int32),
+                    "member": member.to(xp.int32), "q": qn.float().contiguous(), "decode": decode, "weight": weight,
+                    "n_row": n1, "nc": nc, "fit": xp.zeros((nc, 3), device=dev), "fresh": False}
 
         def blocks():
             for a in range(0, N, step):
@@ -281,21 +305,21 @@ class PatchTargets:
                 yield a, c.clamp_min(0), ok
 
         def total(c, x):
-            return torch.zeros(nc, device=dev, dtype=f64).index_add_(0, c, x.double().sum(1))
+            return xp.zeros(nc, device=dev, dtype=f64).index_add_(0, c, x.double().sum(1))
         qf = qn.float()[None]
-        lo = torch.full((nc,), float("inf"), device=dev)
-        hi = torch.zeros(nc, device=dev)
+        lo = xp.full((nc,), float("inf"), device=dev)
+        hi = xp.zeros(nc, device=dev)
         for a, c, ok in blocks():
             A, _ = dist(a)
-            lo.scatter_reduce_(0, c, torch.where(ok, A, torch.full_like(A, float("inf"))).amin(1), "amin")
-            hi.scatter_reduce_(0, c, torch.where(ok, A, torch.zeros_like(A)).amax(1), "amax")
-        lo = torch.where(used, lo, torch.zeros_like(lo))
+            lo.scatter_reduce_(0, c, xp.where(ok, A, xp.full_like(A, float("inf"))).amin(1), "amin")
+            hi.scatter_reduce_(0, c, xp.where(ok, A, xp.zeros_like(A)).amax(1), "amax")
+        lo = xp.where(used, lo, xp.zeros_like(lo))
         scale = _WARP / (hi - lo).clamp_min(1e-12)
 
         def warp(A, c):
-            return torch.log1p((A - lo[c][:, None]).clamp_min_(0.0) * scale[c][:, None]).mul_((_BINS - 1) / math.log1p(_WARP))
-        H = torch.zeros(nc * _BINS, device=dev, dtype=f64)
-        m1, m2 = torch.zeros(nc, device=dev, dtype=f64), torch.zeros(nc, device=dev, dtype=f64)
+            return xp.log1p((A - lo[c][:, None]).clamp_min_(0.0) * scale[c][:, None]).mul_((_BINS - 1) / math.log1p(_WARP))
+        H = xp.zeros(nc * _BINS, device=dev, dtype=f64)
+        m1, m2 = xp.zeros(nc, device=dev, dtype=f64), xp.zeros(nc, device=dev, dtype=f64)
         for a, c, ok in blocks():
             A, _ = dist(a)
             w = qf * ok
@@ -310,7 +334,7 @@ class PatchTargets:
         sd_rank = (H * ((below - 0.5) * (below - 0.5 + H) + H * H / 3.0)).sum(1).clamp_min(0.0).sqrt()
 
         def inv(sd):
-            return torch.where(sd > 1e-9, 1.0 / sd.clamp_min(1e-9), torch.zeros_like(sd)).float()
+            return xp.where(sd > 1e-9, 1.0 / sd.clamp_min(1e-9), xp.zeros_like(sd)).float()
         i_root, i_rank, m1f, belowf, Hf = inv(sd_root), inv(sd_rank), m1.float(), below.float().view(-1), H.float().view(-1)
 
         def target(a, c):
@@ -320,47 +344,47 @@ class PatchTargets:
             f = c[:, None] * _BINS + b
             rank = (belowf[f] + Hf[f] * (u - b).clamp_(0.0, 1.0) - 0.5) * i_rank[c][:, None]
             return (1.0 - h) * (A.sqrt() - m1f[c][:, None]) * i_root[c][:, None] + h * rank
-        t1, t2 = torch.zeros(nc, device=dev, dtype=f64), torch.zeros(nc, device=dev, dtype=f64)
-        t_lo, t_hi = torch.full((nc,), float("inf"), device=dev), torch.full((nc,), -float("inf"), device=dev)
+        t1, t2 = xp.zeros(nc, device=dev, dtype=f64), xp.zeros(nc, device=dev, dtype=f64)
+        t_lo, t_hi = xp.full((nc,), float("inf"), device=dev), xp.full((nc,), -float("inf"), device=dev)
         for a, c, ok in blocks():
             T = target(a, c)
-            t_lo.scatter_reduce_(0, c, torch.where(ok, T, t_lo.new_tensor(float("inf"))).amin(1), "amin")
-            t_hi.scatter_reduce_(0, c, torch.where(ok, T, t_hi.new_tensor(-float("inf"))).amax(1), "amax")
-            T = torch.where(ok, T, T.new_zeros(()))
+            t_lo.scatter_reduce_(0, c, xp.where(ok, T, t_lo.new_tensor(float("inf"))).amin(1), "amin")
+            t_hi.scatter_reduce_(0, c, xp.where(ok, T, t_hi.new_tensor(-float("inf"))).amax(1), "amax")
+            T = xp.where(ok, T, T.new_zeros(()))
             t1 += total(c, qf * T)
             t2 += total(c, qf * T * T)
-        t_lo, t_hi = torch.where(used, t_lo, torch.zeros_like(t_lo)), torch.where(used, t_hi, torch.zeros_like(t_hi))
+        t_lo, t_hi = xp.where(used, t_lo, xp.zeros_like(t_lo)), xp.where(used, t_hi, xp.zeros_like(t_hi))
         width = (t_hi - t_lo).clamp_min(1e-12) / 255.0
-        size = torch.bincount(patch[on], minlength=nc)
-        first = torch.zeros(nc + 1, device=dev, dtype=torch.int64)
+        size = xp.bincount(patch[on], minlength=nc)
+        first = xp.zeros(nc + 1, device=dev, dtype=xp.int64)
         first[1:] = size.cumsum(0)
         member = on.nonzero().squeeze(1)
         member = member[patch[member].argsort(stable=True)]
-        slot = torch.zeros(L, device=dev, dtype=torch.int64)
-        slot[member] = torch.arange(len(member), device=dev) - first[patch[member].long()]
-        per_row = torch.zeros((N + 255) // 256 * 256, device=dev, dtype=torch.int32)
-        per_row[:N] = torch.where(row >= 0, size[row.clamp_min(0).long()], 0)
+        slot = xp.zeros(L, device=dev, dtype=xp.int64)
+        slot[member] = xp.arange(len(member), device=dev) - first[patch[member].long()]
+        per_row = xp.zeros((N + 255) // 256 * 256, device=dev, dtype=xp.int32)
+        per_row[:N] = xp.where(row >= 0, size[row.clamp_min(0).long()], 0)
         per_block = per_row.view(-1, 256).amax(1).long() * 256
         base = per_block.cumsum(0) - per_block
-        code = torch.zeros(int(per_block.sum()), device=dev, dtype=torch.uint8)
+        code = xp.zeros(int(per_block.sum()), device=dev, dtype=xp.uint8)
         for a, c, ok in blocks():
-            u = ((target(a, c) - t_lo[c][:, None]) / width[c][:, None]).round_().clamp_(0, 255).to(torch.uint8)
+            u = ((target(a, c) - t_lo[c][:, None]) / width[c][:, None]).round_().clamp_(0, 255).to(xp.uint8)
             i, l = ok.nonzero(as_tuple=True)
             r = i + a
             code[base[r // 256] + 256 * slot[l] + r % 256] = u[i, l]
         t1 /= n1
         i_T = inv((t2 / n1 - t1 * t1).clamp_min(0.0).sqrt()).double()
-        decode = torch.stack([(t_lo - t1) * i_T, width * i_T], 1).float().contiguous()
-        weight = torch.ones(N, device=dev) if lv["pt_w"] is None else lv["pt_w"].reshape(-1).contiguous()
-        return {"code": code, "base": base, "row": row.contiguous(), "first": first.to(torch.int32), "member": member.to(torch.int32),
+        decode = xp.stack([(t_lo - t1) * i_T, width * i_T], 1).float().contiguous()
+        weight = xp.ones(N, device=dev) if lv["pt_w"] is None else lv["pt_w"].reshape(-1).contiguous()
+        return {"code": code, "base": base, "row": row.contiguous(), "first": first.to(xp.int32), "member": member.to(xp.int32),
                 "q": qn.float().contiguous(), "decode": decode, "weight": weight, "n_row": n1, "nc": nc,
-                "fit": torch.zeros((nc, 3), device=dev), "fresh": False}
+                "fit": xp.zeros((nc, 3), device=dev), "fresh": False}
 
-    @torch.no_grad()
-    def __call__(self, Y: torch.Tensor, Z: torch.Tensor, var: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    @xp.no_grad()
+    def __call__(self, Y: xp.Tensor, Z: xp.Tensor, var: xp.Tensor, out: xp.Tensor) -> xp.Tensor:
         for lv in self.levels:
             if not lv["fresh"]:
-                self._pass(lv, Y, Z, var, torch.empty_like(out))
+                self._pass(lv, Y, Z, var, xp.empty_like(out))
         out.zero_()
         for lv in self.levels:
             self._pass(lv, Y, Z, var, out, self.root)
@@ -371,22 +395,22 @@ class PatchTargets:
     def _table(lv):
         return tuple(lv[key] for key in ("q", "code", "base", "row", "first", "member", "decode", "fit", "weight"))
 
-    @torch.no_grad()
-    def change(self, A: torch.Tensor, B: torch.Tensor, row: torch.Tensor, Z: torch.Tensor, var: torch.Tensor) -> torch.Tensor:
-        out = torch.zeros(len(row), device=A.device)
+    @xp.no_grad()
+    def change(self, A: xp.Tensor, B: xp.Tensor, row: xp.Tensor, Z: xp.Tensor, var: xp.Tensor) -> xp.Tensor:
+        out = xp.zeros(len(row), device=A.device)
         for lv in self.levels:
             if not _launch_ex(_SRC, b"patch_change", (A, B, row, Z, var, *self._table(lv), out),
                               (len(row), self.b2, self.root), (len(row) + 255) // 256, 256, fast_math=True):
                 raise RuntimeError("CUDA kernel launch failed")
         return out
 
-    @torch.no_grad()
-    def trials(self, A: torch.Tensor, steps: torch.Tensor, own: torch.Tensor, row: torch.Tensor, Z: torch.Tensor, var: torch.Tensor) -> torch.Tensor:
+    @xp.no_grad()
+    def trials(self, A: xp.Tensor, steps: xp.Tensor, own: xp.Tensor, row: xp.Tensor, Z: xp.Tensor, var: xp.Tensor) -> xp.Tensor:
         """One energy change for every (proposal, moving row), in proposal order."""
         offers, pieces = steps.shape[:2]
-        out = torch.zeros((offers, len(row)), device=A.device)
-        rank = torch.full((self.N,), -1, device=A.device, dtype=torch.int32)
-        rank[row.long()] = torch.arange(len(row), dtype=torch.int32, device=A.device)
+        out = xp.zeros((offers, len(row)), device=A.device)
+        rank = xp.full((self.N,), -1, device=A.device, dtype=xp.int32)
+        rank[row.long()] = xp.arange(len(row), dtype=xp.int32, device=A.device)
         source = _CHANGES.replace("COUNT_OFFERS", str(offers))
         for lv in self.levels:
             args = A, steps, own, rank, Z, var, *self._table(lv), out
@@ -400,8 +424,8 @@ class PatchTargets:
         if self.is_cuda:
             whole = lv["row"] is None
             parts = (self.N + 31) // 32 if whole else (((self.N + 255) // 256) + nc - 1) // nc
-            sums = torch.zeros((parts, nc, 4), device=Y.device, dtype=torch.float64)
-            patch = torch.cat((Z, var[:, None], lv["q"][:, None]), 1)[lv["member"]].float().contiguous()
+            sums = xp.zeros((parts, nc, 4), device=Y.device, dtype=xp.float64)
+            patch = xp.cat((Z, var[:, None], lv["q"][:, None]), 1)[lv["member"]].float().contiguous()
             table = tuple(lv[key] for key in ("code", "base", "row", "first", "decode", "fit", "weight"))
             if not _launch_ex(_SRC, b"patch_pull", (Y, patch, *table, out, sums), (self.N, self.b2, root, parts, nc),
                               (self.N + 255) // 256, 256, fast_math=True):
@@ -413,7 +437,7 @@ class PatchTargets:
             if not _launch_ex(_SRC, b"patch_pull", (Y, Z, var, *self._table(lv), out, self.sums), (self.N, self.b2, root),
                               (self.N + 255) // 256, 256, fast_math=True):
                 raise RuntimeError("CUDA kernel launch failed")
-            total = torch.zeros((nc, 4), device=Y.device, dtype=torch.float64)
+            total = xp.zeros((nc, 4), device=Y.device, dtype=xp.float64)
             ok = nc > 512 or _launch_ex(_SRC, b"component_sums", (self.sums, lv["row"], total), (self.N, nc), (self.N + 255) // 256, 256, fast_math=True)
             if nc > 512:
                 for a in range(0, self.N, 1 << 22):

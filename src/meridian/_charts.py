@@ -10,8 +10,7 @@ from __future__ import annotations
 
 import math
 import numpy as np
-from scipy import sparse
-import torch
+from . import _arrays as xp
 
 from ._cuda import squared_topk
 
@@ -62,7 +61,12 @@ def _morton(y):
     if dim == 2:
         low, high = robust_quantile_bounds(y, q=0.002)
         unit = ((1 << 24) - 1) / (high - low).amax().clamp_min(1e-12)
-        keys = torch.empty(n, device=y.device, dtype=torch.long)
+        if xp.native():
+            from ._native.rows import keys as chart_keys
+            result = chart_keys(y, low, unit, 24)
+            if result is not None:
+                return result
+        keys = xp.empty(n, device=y.device, dtype=xp.long)
         for first in range(0, n, 1 << 20):
             sl = slice(first, first + (1 << 20))
             xy = ((y[sl] - low) * unit).long().clamp_(0, (1 << 24) - 1)
@@ -71,7 +75,7 @@ def _morton(y):
     y3 = y[:, :3]
     low, high = robust_quantile_bounds(y3, q=0.002)
     unit = ((1 << 21) - 1) / (high - low).amax().clamp_min(1e-12)
-    keys = torch.empty(n, device=y.device, dtype=torch.long)
+    keys = xp.empty(n, device=y.device, dtype=xp.long)
     for first in range(0, n, 1 << 20):
         sl = slice(first, first + (1 << 20))
         xyz = ((y3[sl] - low) * unit).long().clamp_(0, (1 << 21) - 1)
@@ -79,25 +83,30 @@ def _morton(y):
     return keys
 
 
-def _local_w_iso(d: torch.Tensor, out_dim: int) -> torch.Tensor:
+def _local_w_iso(d: xp.Tensor, out_dim: int) -> xp.Tensor:
     """Per-chart Levina-Bickel isometry weight w_iso_c in [0, 1] from exact chart k-NN distances."""
     groups, _, k = d.shape
     if k < 3:
-        return torch.zeros(groups, device=d.device, dtype=torch.float32)
-    rk = d[:, :, -1:].clamp_min(1e-12)
-    dup_cut = 2e-3 * rk
-    d_pos = d[:, :, :-1]
-    valid = (d_pos > dup_cut) & (rk > 1e-12)
-    log_rat = torch.where(valid, torch.log((rk / d_pos.clamp_min(1e-12)).clamp_min(1.0)), torch.zeros_like(d_pos))
-    cnt = valid.sum(dim=2).clamp_min(1).to(d.dtype)
-    has_any = valid.any(dim=2)
-    # Per-point inverse dimension estimate; take median across non-degenerate points in each chart
-    inv_d_pt = torch.where(has_any, log_rat.sum(dim=2) / cnt, torch.full((groups, d.shape[1]), float("nan"), device=d.device, dtype=d.dtype))
-    inv_d_med = torch.nanmedian(inv_d_pt, dim=1).values
-    inv_d_med = torch.where(torch.isfinite(inv_d_med) & (inv_d_med > 1e-6), inv_d_med, torch.full_like(inv_d_med, 1.0 / 200.0))
+        return xp.zeros(groups, device=d.device, dtype=xp.float32)
+    inv_d_pt = None
+    if xp.native():
+        from ._native.rows import chart
+        inv_d_pt = chart(d)
+    if inv_d_pt is None:
+        rk = d[:, :, -1:].clamp_min(1e-12)
+        dup_cut = 2e-3 * rk
+        d_pos = d[:, :, :-1]
+        valid = (d_pos > dup_cut) & (rk > 1e-12)
+        log_rat = xp.where(valid, xp.log((rk / d_pos.clamp_min(1e-12)).clamp_min(1.0)), xp.zeros_like(d_pos))
+        cnt = valid.sum(dim=2).clamp_min(1).to(d.dtype)
+        has_any = valid.any(dim=2)
+        # Per-point inverse dimension estimate; take median across non-degenerate points in each chart
+        inv_d_pt = xp.where(has_any, log_rat.sum(dim=2) / cnt, xp.full((groups, d.shape[1]), float("nan"), device=d.device, dtype=d.dtype))
+    inv_d_med = xp.nanmedian(inv_d_pt, dim=1).values
+    inv_d_med = xp.where(xp.isfinite(inv_d_med) & (inv_d_med > 1e-6), inv_d_med, xp.full_like(inv_d_med, 1.0 / 200.0))
     d_hat = (1.0 / inv_d_med).clamp(1.0, 200.0)
     od = float(out_dim)
-    return (od / d_hat.clamp_min(od)).pow(od).clamp(0.0, 1.0).to(torch.float32)
+    return (od / d_hat.clamp_min(od)).pow(od).clamp(0.0, 1.0).to(xp.float32)
 
 
 def _graph(x, k, w_iso=0.0, *, out_dim: int | None = None, return_w_iso: bool = False):
@@ -105,42 +114,48 @@ def _graph(x, k, w_iso=0.0, *, out_dim: int | None = None, return_w_iso: bool = 
     x = x - x.mean(1, keepdim=True)
     norms = x.square().sum(-1)
     if x.is_cuda:
-        dots = torch.bmm(x, x.transpose(1, 2))
+        dots = xp.bmm(x, x.transpose(1, 2))
     else:
         from ._cpu import mm_bt
-        dots = torch.stack([mm_bt(x[g], x[g]) for g in range(x.shape[0])], dim=0)
+        dots = xp.stack([mm_bt(x[g], x[g]) for g in range(x.shape[0])], dim=0)
     d2, idx = squared_topk(dots, norms, norms, k, diagonal=True)
     d2 = d2.clamp_min_(0)
     d = d2.sqrt()
     groups = d.shape[0]
     if w_iso is None:
         w_vec = _local_w_iso(d, 2 if out_dim is None else int(out_dim))
-    elif isinstance(w_iso, torch.Tensor):
-        w_vec = w_iso.to(device=d.device, dtype=torch.float32).clamp(0.0, 1.0)
+    elif isinstance(w_iso, xp.Tensor):
+        w_vec = w_iso.to(device=d.device, dtype=xp.float32).clamp(0.0, 1.0)
     else:
-        w_vec = torch.full((groups,), max(0.0, min(1.0, float(w_iso))), device=d.device, dtype=torch.float32)
+        w_vec = xp.full((groups,), max(0.0, min(1.0, float(w_iso))), device=d.device, dtype=xp.float32)
 
+    soft = (w_vec >= 0.9999).all()
+    if xp.native():
+        from ._native.rows import chart
+        weights = chart(d, w_vec, soft=soft)
+        if weights is not None:
+            return (idx, weights, w_vec) if return_w_iso else (idx, weights)
     d_shift = d - d[:, :, :1]
-    w_soft = torch.softmax(-d_shift / d_shift.mean(2, keepdim=True).clamp_min(1e-9), 2)
-    if bool((w_vec >= 0.9999).all().item()):
+    w_soft = xp.softmax(-d_shift / d_shift.mean(2, keepdim=True).clamp_min(1e-9), 2)
+    if soft:
         return (idx, w_soft, w_vec) if return_w_iso else (idx, w_soft)
     target_s = math.log2(max(k, 2))
     log_target = math.log(target_s)
     d_max = d_shift[:, :, -1:].clamp_min(1e-24)
     # 6-step log-space Newton on log(sum_j exp(-d_j / sigma)) = log(target_s);
     # eliminates the 1.95e-3 * d_max floor of 12-step linear bisection on sharp subclusters.
-    log_lo = torch.log((d_max * 1e-12).clamp_min(1e-30))
-    log_hi = torch.log(d_max * 8.0)
-    log_sig = torch.log(d_shift.mean(dim=2, keepdim=True).clamp_min(1e-30)).clamp(log_lo, log_hi)
+    log_lo = xp.log((d_max * 1e-12).clamp_min(1e-30))
+    log_hi = xp.log(d_max * 8.0)
+    log_sig = xp.log(d_shift.mean(dim=2, keepdim=True).clamp_min(1e-30)).clamp(log_lo, log_hi)
     for _ in range(6):
-        z = d_shift * torch.exp(-log_sig)
-        e = torch.exp(-z)
+        z = d_shift * xp.exp(-log_sig)
+        e = xp.exp(-z)
         f = e.sum(dim=2, keepdim=True).clamp_min(1e-12)
-        err = log_target - torch.log(f)
+        err = log_target - xp.log(f)
         fp = (e * z).sum(dim=2, keepdim=True) / f
         step = (err / fp.clamp_min(1e-4)).clamp(-3.0, 3.0)
         log_sig = (log_sig + step).clamp(log_lo, log_hi)
-    w_raw = torch.exp(-d_shift * torch.exp(-log_sig))
+    w_raw = xp.exp(-d_shift * xp.exp(-log_sig))
     w_fuzzy = w_raw / w_raw.sum(dim=2, keepdim=True).clamp_min(1e-12)
     wc = w_vec[:, None, None]
     weights = (1.0 - wc) * w_fuzzy + wc * w_soft
@@ -153,9 +168,9 @@ def _squared_distance(u, v):
 
 def _field(weights, q, sources):
     if weights.is_cuda:
-        return q * weights.sum(2, keepdim=True) - torch.bmm(weights, sources)
+        return q * weights.sum(2, keepdim=True) - xp.bmm(weights, sources)
     from ._cpu import mm_bt
-    proj = torch.stack([mm_bt(weights[g], sources[g].T.contiguous()) for g in range(weights.shape[0])], dim=0)
+    proj = xp.stack([mm_bt(weights[g], sources[g].T.contiguous()) for g in range(weights.shape[0])], dim=0)
     return q * weights.sum(2, keepdim=True) - proj
 
 
@@ -164,14 +179,14 @@ def _optimize(y, idx, weights, steps, w_iso=0.0):
     groups, size, k = idx.shape
     out_dim = y.shape[-1]
     dev = y.device
-    if isinstance(w_iso, torch.Tensor):
+    if isinstance(w_iso, xp.Tensor):
         w_vec = w_iso.to(device=dev, dtype=y.dtype).clamp(0.0, 1.0)
     else:
-        w_vec = torch.full((groups,), max(0.0, min(1.0, float(w_iso))), device=dev, dtype=y.dtype)
-    if isinstance(steps, torch.Tensor):
-        s_vec = steps.to(device=dev, dtype=torch.int32)
+        w_vec = xp.full((groups,), max(0.0, min(1.0, float(w_iso))), device=dev, dtype=y.dtype)
+    if isinstance(steps, xp.Tensor):
+        s_vec = steps.to(device=dev, dtype=xp.int32)
     else:
-        s_vec = torch.full((groups,), int(steps), device=dev, dtype=torch.int32)
+        s_vec = xp.full((groups,), int(steps), device=dev, dtype=xp.int32)
     max_steps = int(s_vec.max().item()) if groups > 0 else 0
     if max_steps <= 0:
         return y.clone()
@@ -183,25 +198,25 @@ def _optimize(y, idx, weights, steps, w_iso=0.0):
     att_mult = 1.0 - _CHART_CONST['att_mult_w'] * wc
 
     d2 = _squared_distance(y, y)
-    log_h2 = torch.log(
+    log_h2 = xp.log(
         (y.square().sum(2).mean(1) * ((k / size) ** (2.0 / float(out_dim)))).clamp_min(1e-12)
     )[:, None, None]
     log_k = math.log(float(k))
     for t in range(_CHART_CONST['bw_iters']):
-        inv_h2 = torch.exp(-log_h2)
+        inv_h2 = xp.exp(-log_h2)
         r = d2 * inv_h2
         r_nu = r.clamp_min(1e-12).pow(nu)
         q = (1.0 + r_nu).reciprocal_()
         q.diagonal(dim1=1, dim2=2).zero_()
         count = q.sum(2).mean(1)[:, None, None].clamp_min(1e-6)
-        err_h = log_k - torch.log(count)
+        err_h = log_k - xp.log(count)
         if bool((err_h.abs() < _CHART_CONST['bw_tol']).all()):
             break
         if t < _CHART_CONST['bw_iters'] - 1:
             deriv = (nu * (q * (1.0 - q)).sum(2).mean(1)[:, None, None] / count).clamp_min(_CHART_CONST['bw_deriv_min'])
-            step_h = torch.where(err_h.abs() < _CHART_CONST['bw_tol'], torch.zeros_like(err_h), torch.clamp(err_h / deriv, -_CHART_CONST['bw_step_cap'], _CHART_CONST['bw_step_cap']))
+            step_h = xp.where(err_h.abs() < _CHART_CONST['bw_tol'], xp.zeros_like(err_h), xp.clamp(err_h / deriv, -_CHART_CONST['bw_step_cap'], _CHART_CONST['bw_step_cap']))
             log_h2 = log_h2 + step_h
-    h = torch.exp(0.5 * log_h2).clamp_min(1e-6)
+    h = xp.exp(0.5 * log_h2).clamp_min(1e-6)
     edge_mass = q.gather(2, idx).mean(2, keepdim=True)
     excess = (edge_mass * (size - 1) / count - 1.0).clamp_min_(0.0)
     tether_raw = (k / size) / (excess.square() + k / size)
@@ -210,9 +225,9 @@ def _optimize(y, idx, weights, steps, w_iso=0.0):
 
     z0 = y / h
     z = z0
-    ids = idx + torch.arange(groups, device=dev)[:, None, None] * size
-    m = torch.zeros_like(z)
-    v = torch.zeros((groups, size, 1), device=dev, dtype=y.dtype)
+    ids = idx + xp.arange(groups, device=dev)[:, None, None] * size
+    m = xp.zeros_like(z)
+    v = xp.zeros((groups, size, 1), device=dev, dtype=y.dtype)
     s_f = s_vec.to(y.dtype).clamp_min(1.0)[:, None, None]
     for t in range(max_steps):
         active = (t < s_vec)[:, None, None]
@@ -236,9 +251,9 @@ def _optimize(y, idx, weights, steps, w_iso=0.0):
         m_new = _CHART_CONST['mom_b'] * m + (1.0 - _CHART_CONST['mom_b']) * force
         v_new = _CHART_CONST['rms_b'] * v + (1.0 - _CHART_CONST['rms_b']) * force.square().sum(-1, keepdim=True)
         z_new = z - lr_base * (1.0 - (float(t) / s_f) ** 2) * m_new / (v_new.sqrt() + 1e-6)
-        m = torch.where(active, m_new, m)
-        v = torch.where(active, v_new, v)
-        z = torch.where(active, z_new, z)
+        m = xp.where(active, m_new, m)
+        v = xp.where(active, v_new, v)
+        z = xp.where(active, z_new, z)
     return z * h
 
 
@@ -246,14 +261,14 @@ def _solve(x, y, k, steps, w_iso=None):
     out_dim = int(y.shape[2])
     idx, weights, w_vec = _graph(x, k, w_iso=w_iso, out_dim=out_dim, return_w_iso=True)
     if steps is None:
-        s_vec = torch.round(_CHART_CONST['steps_0'] + _CHART_CONST['steps_w'] * w_vec).to(torch.int32)
-    elif isinstance(steps, torch.Tensor):
-        s_vec = steps.to(device=y.device, dtype=torch.int32)
+        s_vec = xp.round(_CHART_CONST['steps_0'] + _CHART_CONST['steps_w'] * w_vec).to(xp.int32)
+    elif isinstance(steps, xp.Tensor):
+        s_vec = steps.to(device=y.device, dtype=xp.int32)
     else:
-        s_vec = torch.full((len(y),), int(steps), device=y.device, dtype=torch.int32)
+        s_vec = xp.full((len(y),), int(steps), device=y.device, dtype=xp.int32)
     center = y.mean(1, keepdim=True)
     z = (y - center).contiguous()
-    if y.is_cuda and torch.version.cuda and z.size(1) == _WIDTH:
+    if y.is_cuda and xp.version.cuda and z.size(1) == _WIDTH:
         if z.size(2) == 2:
             from ._charts_cuda import optimize_cuda
             if optimize_cuda(z, idx, weights, s_vec, w_iso=w_vec):
@@ -266,16 +281,16 @@ def _solve(x, y, k, steps, w_iso=None):
             from ._charts_cuda import optimize_cuda_nd
             if optimize_cuda_nd(z, idx, weights, s_vec, w_iso=w_vec):
                 return z + center
-    if not y.is_cuda and z.dtype == torch.float32:
+    if not y.is_cuda and z.dtype == xp.float32:
         from ._cpu import optimize_cpu_charts
         return optimize_cpu_charts(z, idx, weights, s_vec, w_iso=w_vec) + center
     return _optimize(z, idx, weights, s_vec, w_iso=w_vec) + center
 
 
-def _rotations_for_dim(out_dim: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+def _rotations_for_dim(out_dim: int, device: xp.device, dtype: xp.dtype) -> xp.Tensor:
     if out_dim == 2:
         c, s = np.cos(np.pi / 8), np.sin(np.pi / 8)
-        return torch.tensor(
+        return xp.tensor(
             [[[1.0, 1.0], [-1.0, 1.0]], [[c, s], [-s, c]], [[c, -s], [s, c]]],
             device=device, dtype=dtype,
         )
@@ -284,29 +299,30 @@ def _rotations_for_dim(out_dim: int, device: torch.device, dtype: torch.dtype) -
         rz = np.array([[a, -a, 0.0], [a, a, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
         rx = np.array([[1.0, 0.0, 0.0], [0.0, a, -a], [0.0, a, a]], dtype=np.float32)
         ry = np.array([[a, 0.0, a], [0.0, 1.0, 0.0], [-a, 0.0, a]], dtype=np.float32)
-        return torch.as_tensor(np.stack([rz, rx, ry], axis=0), device=device, dtype=dtype)
+        return xp.as_tensor(np.stack([rz, rx, ry], axis=0), device=device, dtype=dtype)
     rng_q = np.random.default_rng(out_dim)
     mats = [np.linalg.qr(rng_q.normal(size=(out_dim, out_dim)))[0].astype(np.float32) for _ in range(3)]
-    return torch.as_tensor(np.stack(mats, axis=0), device=device, dtype=dtype)
+    return xp.as_tensor(np.stack(mats, axis=0), device=device, dtype=dtype)
 
 
 def refine(x, y, k, steps, device, mean, scale, metric="euclidean", w_iso=None):
     """Solve overlapping charts at four angles, streaming dense or sparse CSR features."""
+    from scipy import sparse
     n = int(x.shape[0])
     d_in = int(x.shape[1])
     size = min(_WIDTH, n)
     k = min(k, size - 1)
     if size < 4 or (steps is not None and int(steps) <= 0):
         return y
-    host_y = torch.from_numpy(y)
+    host_y = xp.from_numpy(y)
     keys = _morton(host_y.to(device))
     order = keys.argsort(stable=True).cpu()
     del keys
-    out = torch.empty_like(host_y)
+    out = xp.empty_like(host_y)
     is_sp = sparse.issparse(x)
     x_src = (x.tocsr() if not sparse.isspmatrix_csr(x) else x) if is_sp else x
-    host_x = None if is_sp else (torch.from_numpy(x) if min(x.strides) >= 0 and x.flags.writeable else None)
-    shift = torch.as_tensor(mean, device=device, dtype=torch.float64) if mean is not None else None
+    host_x = None if is_sp else (xp.from_numpy(x) if min(x.strides) >= 0 and x.flags.writeable else None)
+    shift = xp.as_tensor(mean, device=device, dtype=xp.float64) if mean is not None else None
     out_dim = int(host_y.shape[1])
     rotations = _rotations_for_dim(out_dim, device, host_y.dtype)
 
@@ -322,12 +338,12 @@ def refine(x, y, k, steps, device, mean, scale, metric="euclidean", w_iso=None):
         groups_per_batch = max(1, min(hw_groups, mem_groups))
     limit = groups_per_batch * size
 
-    def _gather_feats(ids_t: torch.Tensor) -> torch.Tensor:
+    def _gather_feats(ids_t: xp.Tensor) -> xp.Tensor:
         if is_sp:
-            return torch.from_numpy(x_src[ids_t.numpy()].toarray())
+            return xp.from_numpy(x_src[ids_t.numpy()].toarray())
         if host_x is not None:
             return host_x.index_select(0, ids_t)
-        return torch.from_numpy(np.ascontiguousarray(x_src[ids_t.numpy()]))
+        return xp.from_numpy(np.ascontiguousarray(x_src[ids_t.numpy()]))
 
     full = (n // size) * size
     for start in range(0, full, limit):
@@ -363,16 +379,16 @@ def _refine_group(x, y, shift, scale, k, steps, size, rotations, device, metric=
     return v.cpu()
 
 
-@torch.no_grad()
+@xp.no_grad()
 def refine_on_device(
-    u: torch.Tensor,
-    v: torch.Tensor,
+    u: xp.Tensor,
+    v: xp.Tensor,
     k: int,
     steps=None,
     *,
     chart_width: int | None = None,
     w_iso=None,
-) -> torch.Tensor:
+) -> xp.Tensor:
     """Zero-copy on-device overlapping Morton local chart refinement for already-normalized X_t and Y_t."""
     n = len(u)
     width = _WIDTH if chart_width is None else int(chart_width)
@@ -388,7 +404,8 @@ def refine_on_device(
     has_cuda_kernel = False
     if dev.type == "cuda" and out_dim <= 32:
         try:
-            from cuda.bindings import driver as _drv  # noqa: F401
+            if not xp.native():
+                from cuda.bindings import driver as _drv  # noqa: F401
             has_cuda_kernel = True
         except ImportError:
             has_cuda_kernel = False
@@ -402,6 +419,15 @@ def refine_on_device(
 
     full = (n // size) * size
     out = v.clone()
+
+    def update(ids):
+        upd = _solve(u[ids].view(-1, size, d_in), out[ids].view(-1, size, out_dim), k, steps, w_iso=w_iso)
+        out[ids] = upd.view(-1, out_dim)
+
+    run = update
+    if xp.native() and size == _WIDTH and full >= limit:
+        from ._native.graph import Pages
+        run = Pages(update, limit)
     for rot in (None, rotations[0], rotations[1], rotations[2]):
         if rot is None or out.is_cuda:
             v_rot = out if rot is None else (out @ rot)
@@ -411,9 +437,7 @@ def refine_on_device(
         keys = _morton(v_rot)
         order = keys.argsort(stable=True)
         for start in range(0, full, limit):
-            ids = order[start:min(start + limit, full)]
-            upd = _solve(u[ids].view(-1, size, d_in), out[ids].view(-1, size, out_dim), k, steps, w_iso=w_iso)
-            out[ids] = upd.view(-1, out_dim)
+            run(order[start:min(start + limit, full)])
         if full < n:
             ids = order[-size:]
             tail = _solve(u[ids].view(1, size, d_in), out[ids].view(1, size, out_dim), k, steps, w_iso=w_iso).view(size, out_dim)

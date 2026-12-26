@@ -343,7 +343,8 @@ def test_streamed_refused_host_allocations_fall_back_cleanly():
             assert "main memory" in str(m.fit_route_["reason"]).lower()
 
     with mock.patch("meridian.meridian._all_rows_memory", return_value=1 << 50), \
-         mock.patch("cuda.bindings.driver.cuMemHostRegister", return_value=(304,)):
+         mock.patch("cuda.bindings.driver.cuMemHostRegister", return_value=(304,)), \
+         mock.patch("meridian._native.ffi.cuMemHostRegister", return_value=(304,)):
         m = MERIDIAN(device="cuda", seed=0, n_epochs=50, atlas_size=300)
         Y = m.fit_transform(X)
         assert Y.shape == (600, 2) and np.isfinite(Y).all()

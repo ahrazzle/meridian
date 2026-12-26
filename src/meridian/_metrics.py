@@ -4,10 +4,11 @@ from __future__ import annotations
 import math
 import sys
 import numpy as np
-from numba import njit, prange
-from scipy import sparse
-from scipy.sparse.csgraph import connected_components
-import torch
+from . import _arrays as xp
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from scipy import sparse
 
 VALID_METRICS = ("euclidean", "cosine", "correlation", "precomputed")
 
@@ -45,6 +46,7 @@ def _backed_dataset_types() -> tuple[type, ...]:
 
 def _is_backed_dataset(X) -> bool:
     """True only for live backed AnnData CSR/CSC datasets or h5py.Dataset instances."""
+    from scipy import sparse
     if isinstance(X, np.ndarray) or sparse.issparse(X):
         return False
     types = _backed_dataset_types()
@@ -58,6 +60,7 @@ def _materialize_backed(X):
 
 def _read_backed_rows(X, a: int, b: int, *, check_finite: bool = False):
     """Read row slice [a:b] from a backed dataset. Note: backed CSC row slicing may scan full arrays per chunk."""
+    from scipy import sparse
     part = X[a:b]
     if check_finite:
         if sparse.issparse(part):
@@ -70,7 +73,7 @@ def _read_backed_rows(X, a: int, b: int, *, check_finite: bool = False):
 
 def _validate_real_dtype(X, name: str = "X") -> None:
     """Reject complex and temporal dtypes fail-closed without ComplexWarning or timestamp coercion."""
-    if isinstance(X, torch.Tensor):
+    if isinstance(X, xp.Tensor):
         if X.is_complex():
             raise ValueError(f"Input {name} must be real-valued numeric data, got dtype {X.dtype}.")
         return
@@ -87,6 +90,7 @@ def _validate_real_dtype(X, name: str = "X") -> None:
 
 
 def _validate_2d(X, name: str = "X") -> tuple[int, int, bool]:
+    from scipy import sparse
     is_sp = sparse.issparse(X)
     if is_sp:
         if X.ndim != 2:
@@ -114,6 +118,7 @@ def preprocess_fit_stats(X, metric: str, chunk_bytes: int = 1 << 26) -> tuple[np
     full out-of-core execution (preprocess_fit allocates an (N, D) float32 buffer, atlas/megascale
     paths materialize via _materialize_backed, and backed CSC row slices may read full arrays per chunk).
     """
+    from scipy import sparse
     metric = validate_metric(metric)
     if metric == "precomputed":
         raise ValueError("preprocess_fit_stats does not apply to metric='precomputed'")
@@ -200,7 +205,7 @@ def _center_rows(x):
     """
     if 0 in x.shape:
         return x
-    if isinstance(x, torch.Tensor):
+    if isinstance(x, xp.Tensor):
         const = x.amin(dim=1, keepdim=True) == x.amax(dim=1, keepdim=True)
         return (x - x.mean(dim=1, keepdim=True)).masked_fill_(const, 0.0)
     const = (x == x[:, :1]).all(axis=1)
@@ -217,6 +222,7 @@ def normalize_rows_float32(
     x_scale: float,
 ) -> np.ndarray:
     """Normalize one bounded dense or sparse slice in float64 precision into a float32 array."""
+    from scipy import sparse
     if _is_backed_dataset(X_slice):
         X_slice = _materialize_backed(X_slice)
     if sparse.issparse(X_slice):
@@ -251,6 +257,7 @@ def preprocess_fit(X, metric: str) -> tuple[np.ndarray, np.ndarray | None, float
 
     Peak transient memory is bounded by ~64 MB regardless of N * D, avoiding 3x float64 densification.
     """
+    from scipy import sparse
     metric = validate_metric(metric)
     if metric == "precomputed":
         raise ValueError("preprocess_fit does not apply to metric='precomputed'")
@@ -276,6 +283,7 @@ def preprocess_transform(
     x_scale: float,
 ) -> np.ndarray:
     """Normalize query feature matrix X_new in bounded float64 chunks consistently with fit()."""
+    from scipy import sparse
     metric = validate_metric(metric)
     if metric == "precomputed":
         raise ValueError("preprocess_transform does not apply to metric='precomputed'")
@@ -294,11 +302,11 @@ def preprocess_transform(
 
 
 def normalize_chunk_torch(
-    chunk: torch.Tensor,
+    chunk: xp.Tensor,
     metric: str,
-    mean: torch.Tensor | None,
+    mean: xp.Tensor | None,
     scale: float,
-) -> torch.Tensor:
+) -> xp.Tensor:
     """Device-side float64 chunk normalization bounded in transient VRAM for wide D."""
     _validate_real_dtype(chunk, "X")
     N, D = chunk.shape
@@ -308,7 +316,7 @@ def normalize_chunk_torch(
     max_rows = max(64, (1 << 23) // max(D, 1))
     if N <= max_rows:
         q64 = chunk.double()
-        if not torch.isfinite(q64).all():
+        if not xp.isfinite(q64).all():
             raise ValueError("Input contains NaN, Inf or values outside the normalized range.")
         if metric == "euclidean":
             s = scale if scale > 0.0 else 1.0
@@ -317,12 +325,12 @@ def normalize_chunk_torch(
             if metric == "correlation":
                 q64 = _center_rows(q64)
             norms = q64.norm(dim=1, keepdim=True)
-            safe = torch.where(norms > 0.0, norms, torch.ones_like(norms))
+            safe = xp.where(norms > 0.0, norms, xp.ones_like(norms))
             q = (q64 / safe).float()
-        if not torch.isfinite(q).all():
+        if not xp.isfinite(q).all():
             raise ValueError("Input contains NaN, Inf or values outside the normalized range.")
         return q
-    out = torch.empty((N, D), device=chunk.device, dtype=torch.float32)
+    out = xp.empty((N, D), device=chunk.device, dtype=xp.float32)
     for a in range(0, N, max_rows):
         b = min(a + max_rows, N)
         out[a:b] = normalize_chunk_torch(chunk[a:b], metric, mean, scale)
@@ -338,263 +346,9 @@ def _run_numba(kernel, *args):
     return _compute(kernel, *args)
 
 
-@njit(cache=True)
-def _extract_csr_topk(
-    indptr: np.ndarray,
-    indices: np.ndarray,
-    data: np.ndarray,
-    k: int,
-    exclude_diag: bool,
-):
-    """Extract up to k smallest-distance neighbors per row from a CSR matrix.
-
-    Preserves explicit zero-distance edges, deduplicates repeated column indices
-    in a row by keeping the minimum distance, and skips self-loops if requested.
-    """
-    n = len(indptr) - 1
-    out_idx = np.zeros((n, k), dtype=np.int64)
-    out_dist = np.zeros((n, k), dtype=np.float64)
-    out_valid = np.zeros((n, k), dtype=np.bool_)
-
-    for i in range(n):
-        start = indptr[i]
-        stop = indptr[i + 1]
-        m = stop - start
-        if m == 0:
-            continue
-        # Collect non-self entries for row i
-        cols = np.empty(m, dtype=np.int64)
-        vals = np.empty(m, dtype=np.float64)
-        cnt = 0
-        for p in range(start, stop):
-            j = indices[p]
-            if exclude_diag and j == i:
-                continue
-            v = data[p]
-            if not np.isfinite(v):
-                continue
-            cols[cnt] = j
-            vals[cnt] = v if v > 0.0 else 0.0
-            cnt += 1
-        if cnt == 0:
-            continue
-        # Sort by (col, val) to deduplicate duplicate edges keeping min distance
-        if cnt > 1:
-            order_c = np.argsort(cols[:cnt])
-            u_cols = np.empty(cnt, dtype=np.int64)
-            u_vals = np.empty(cnt, dtype=np.float64)
-            uc = 0
-            for t in range(cnt):
-                c = cols[order_c[t]]
-                v = vals[order_c[t]]
-                if uc > 0 and u_cols[uc - 1] == c:
-                    if v < u_vals[uc - 1]:
-                        u_vals[uc - 1] = v
-                else:
-                    u_cols[uc] = c
-                    u_vals[uc] = v
-                    uc += 1
-            cols = u_cols[:uc]
-            vals = u_vals[:uc]
-            cnt = uc
-        else:
-            cols = cols[:1]
-            vals = vals[:1]
-
-        order_v = np.argsort(vals)
-        take = k if cnt >= k else cnt
-        for t in range(take):
-            pos = order_v[t]
-            out_idx[i, t] = cols[pos]
-            out_dist[i, t] = vals[pos]
-            out_valid[i, t] = True
-        if take < k:
-            last_idx = out_idx[i, take - 1]
-            last_d = out_dist[i, take - 1]
-            for t in range(take, k):
-                out_idx[i, t] = last_idx
-                out_dist[i, t] = last_d
-    return out_idx, out_dist, out_valid
-
-
-@njit(cache=True)
-def _heap_push(heap_d, heap_v, size, d, v):
-    i = size
-    heap_d[i] = d
-    heap_v[i] = v
-    while i > 0:
-        p = (i - 1) >> 1
-        if heap_d[p] <= heap_d[i]:
-            break
-        heap_d[p], heap_d[i] = heap_d[i], heap_d[p]
-        heap_v[p], heap_v[i] = heap_v[i], heap_v[p]
-        i = p
-    return size + 1
-
-
-@njit(cache=True)
-def _heap_pop(heap_d, heap_v, size):
-    d0 = heap_d[0]
-    v0 = heap_v[0]
-    size -= 1
-    if size > 0:
-        heap_d[0] = heap_d[size]
-        heap_v[0] = heap_v[size]
-        i = 0
-        while True:
-            l = (i << 1) + 1
-            if l >= size:
-                break
-            r = l + 1
-            best = r if (r < size and heap_d[r] < heap_d[l]) else l
-            if heap_d[i] <= heap_d[best]:
-                break
-            heap_d[i], heap_d[best] = heap_d[best], heap_d[i]
-            heap_v[i], heap_v[best] = heap_v[best], heap_v[i]
-            i = best
-    return d0, v0, size
-
-
-@njit(cache=True)
-def _incremental_dijkstra_update(indptr, indices, data, source, min_dist, heap_d, heap_v):
-    """Early-stopped Dijkstra from `source` that only relaxes nodes improving `min_dist`."""
-    if 0.0 >= min_dist[source]:
-        return
-    min_dist[source] = 0.0
-    hsize = _heap_push(heap_d, heap_v, 0, 0.0, source)
-    cap = len(heap_d)
-    while hsize > 0:
-        du, u, hsize = _heap_pop(heap_d, heap_v, hsize)
-        if du > min_dist[u]:
-            continue
-        start = indptr[u]
-        stop = indptr[u + 1]
-        for p in range(start, stop):
-            v = indices[p]
-            nd = du + data[p]
-            if nd < min_dist[v]:
-                min_dist[v] = nd
-                if hsize < cap:
-                    hsize = _heap_push(heap_d, heap_v, hsize, nd, v)
-
-
-@njit(cache=True)
-def _seed_graph_landmarks(indptr, indices, data, comp_labels, n_comp, n_macro, alpha, seed_order, uniforms):
-    """Density-tempered D^alpha landmark seeding on a sparse CSR graph in O(N log M)."""
-    n = len(indptr) - 1
-    chosen = np.empty(n_macro, dtype=np.int64)
-    is_chosen = np.zeros(n, dtype=np.bool_)
-    min_dist = np.full(n, np.inf, dtype=np.float64)
-    # Allocate heap generously (edge count can cause re-pushes)
-    cap = max(4 * n, len(indices) + n + 16)
-    heap_d = np.empty(cap, dtype=np.float64)
-    heap_v = np.empty(cap, dtype=np.int64)
-
-    count = 0
-    # Seed 1 landmark per connected component (largest components first)
-    comp_seen = np.zeros(n_comp, dtype=np.bool_)
-    for t in range(len(seed_order)):
-        if count >= n_macro:
-            break
-        u = seed_order[t]
-        c = comp_labels[u]
-        if not comp_seen[c]:
-            comp_seen[c] = True
-            chosen[count] = u
-            is_chosen[u] = True
-            count += 1
-            _incremental_dijkstra_update(indptr, indices, data, u, min_dist, heap_d, heap_v)
-
-    # Fill remaining landmarks by density-tempered D^alpha sampling on finite min_dist
-    u_idx = 0
-    while count < n_macro:
-        max_d = 0.0
-        for i in range(n):
-            if (not is_chosen[i]) and np.isfinite(min_dist[i]) and min_dist[i] > max_d:
-                max_d = min_dist[i]
-        if max_d <= 1e-15:
-            # Pick first unchosen finite or unvisited node deterministically
-            picked = -1
-            for t in range(len(seed_order)):
-                u = seed_order[t]
-                if not is_chosen[u]:
-                    picked = u
-                    break
-            if picked < 0:
-                break
-        else:
-            total = 0.0
-            for i in range(n):
-                if (not is_chosen[i]) and np.isfinite(min_dist[i]) and min_dist[i] > 0.0:
-                    w = (min_dist[i] / max_d) ** (2.0 * alpha)
-                    total += w
-            if total <= 1e-30:
-                picked = -1
-                for t in range(len(seed_order)):
-                    u = seed_order[t]
-                    if not is_chosen[u]:
-                        picked = u
-                        break
-                if picked < 0:
-                    break
-            else:
-                target = uniforms[u_idx % len(uniforms)] * total
-                u_idx += 1
-                acc = 0.0
-                picked = -1
-                for i in range(n):
-                    if (not is_chosen[i]) and np.isfinite(min_dist[i]) and min_dist[i] > 0.0:
-                        acc += (min_dist[i] / max_d) ** (2.0 * alpha)
-                        if acc >= target:
-                            picked = i
-                            break
-                if picked < 0:
-                    for i in range(n - 1, -1, -1):
-                        if not is_chosen[i]:
-                            picked = i
-                            break
-        chosen[count] = picked
-        is_chosen[picked] = True
-        count += 1
-        _incremental_dijkstra_update(indptr, indices, data, picked, min_dist, heap_d, heap_v)
-
-    return chosen[:count]
-
-
-@njit(cache=True, parallel=True)
-def _parallel_dijkstra_chunk(indptr, indices, data, sources):
-    """Exact single-source Dijkstra in parallel over a chunk of landmark sources."""
-    n = len(indptr) - 1
-    m = len(sources)
-    dists = np.full((m, n), np.inf, dtype=np.float32)
-    cap = max(4 * n, len(indices) + n + 16)
-    for b in prange(m):
-        src = sources[b]
-        d_row = np.full(n, np.inf, dtype=np.float64)
-        heap_d = np.empty(cap, dtype=np.float64)
-        heap_v = np.empty(cap, dtype=np.int64)
-        d_row[src] = 0.0
-        hsize = _heap_push(heap_d, heap_v, 0, 0.0, src)
-        while hsize > 0:
-            du, u, hsize = _heap_pop(heap_d, heap_v, hsize)
-            if du > d_row[u]:
-                continue
-            start = indptr[u]
-            stop = indptr[u + 1]
-            for p in range(start, stop):
-                v = indices[p]
-                nd = du + data[p]
-                if nd < d_row[v]:
-                    d_row[v] = nd
-                    if hsize < cap:
-                        hsize = _heap_push(heap_d, heap_v, hsize, nd, v)
-        for i in range(n):
-            dists[b, i] = np.float32(d_row[i])
-    return dists
-
-
 def _build_sym_distance_csr(G_csr: sparse.csr_matrix) -> sparse.csr_matrix:
     """Build an undirected symmetrized distance CSR graph using min(w_ij, w_ji)."""
+    from scipy import sparse
     n = G_csr.shape[0]
     coo = G_csr.tocoo()
     mask = (coo.row != coo.col) & np.isfinite(coo.data)
@@ -628,13 +382,15 @@ def parse_precomputed_fit(
     n_macro: int | None,
     alpha_seed: float,
     seed: int,
-    device: torch.device,
+    device: xp.device,
 ) -> dict:
     """Parse a precomputed sparse CSR k-NN graph or dense (N, N) distance matrix.
 
     Returns tensors needed by MERIDIAN._fit_reference without ever densifying a
     sparse (N, N) graph.
     """
+    from scipy import sparse
+    from scipy.sparse.csgraph import connected_components
     is_sp = sparse.issparse(X)
     if is_sp:
         if X.ndim != 2 or X.shape[0] != X.shape[1]:
@@ -657,6 +413,7 @@ def parse_precomputed_fit(
         row_nnz = np.diff(G.indptr)
         max_deg = int(row_nnz.max()) if len(row_nnz) else 0
         k_eff = min(k_req, max(1, max_deg))
+        from ._sparse_graph import _extract_csr_topk
         knn_idx_np, knn_dists_np, knn_valid_np = _extract_csr_topk(
             G.indptr.astype(np.int64, copy=False),
             G.indices.astype(np.int64, copy=False),
@@ -743,6 +500,7 @@ def parse_precomputed_fit(
         # Stable sort so nodes from larger components appear first
         seed_order = perm[np.argsort(-comp_sizes[comp_labels[perm]], kind="stable")]
         uniforms = rng.random(M_macro * 2 + 16, dtype=np.float64)
+        from ._sparse_graph import _seed_graph_landmarks, _parallel_dijkstra_chunk
         landmarks = _seed_graph_landmarks(
             G_sym.indptr.astype(np.int64, copy=False),
             G_sym.indices.astype(np.int64, copy=False),
@@ -848,15 +606,15 @@ def parse_precomputed_fit(
         "N": N,
         "k_eff": k_eff,
         "M_macro": M_macro,
-        "knn_idx": torch.as_tensor(knn_idx_np, device=device, dtype=torch.long),
-        "knn_dists": torch.as_tensor(knn_dists_np, device=device, dtype=torch.float32),
-        "knn_valid": None if all_valid else torch.as_tensor(knn_valid_np, device=device, dtype=torch.bool),
-        "macro_assign": torch.as_tensor(macro_assign_np, device=device, dtype=torch.long),
-        "lm_idx": torch.as_tensor(best_m, device=device, dtype=torch.long),
-        "B_vals": torch.as_tensor(w_b, device=device, dtype=torch.float32),
-        "lm_mass": torch.as_tensor(lm_mass_np, device=device, dtype=torch.float32),
-        "D_macro": torch.as_tensor(D_macro_np, device=device, dtype=torch.float32),
-        "landmarks": torch.as_tensor(landmarks, dtype=torch.long),
+        "knn_idx": xp.as_tensor(knn_idx_np, device=device, dtype=xp.long),
+        "knn_dists": xp.as_tensor(knn_dists_np, device=device, dtype=xp.float32),
+        "knn_valid": None if all_valid else xp.as_tensor(knn_valid_np, device=device, dtype=xp.bool),
+        "macro_assign": xp.as_tensor(macro_assign_np, device=device, dtype=xp.long),
+        "lm_idx": xp.as_tensor(best_m, device=device, dtype=xp.long),
+        "B_vals": xp.as_tensor(w_b, device=device, dtype=xp.float32),
+        "lm_mass": xp.as_tensor(lm_mass_np, device=device, dtype=xp.float32),
+        "D_macro": xp.as_tensor(D_macro_np, device=device, dtype=xp.float32),
+        "landmarks": xp.as_tensor(landmarks, dtype=xp.long),
         "d_scale": d_scale,
     }
 
@@ -865,10 +623,11 @@ def parse_precomputed_query(
     X_new,
     n_ref: int,
     k_eff: int,
-    device: torch.device,
+    device: xp.device,
     d_scale: float = 1.0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+) -> tuple[xp.Tensor, xp.Tensor, xp.Tensor | None]:
     """Parse an (M, N_ref) sparse CSR or dense query-to-reference distance matrix."""
+    from scipy import sparse
     if sparse.issparse(X_new):
         if X_new.ndim != 2 or X_new.shape[1] != n_ref:
             raise ValueError(f"Expected 2D sparse matrix (M, {n_ref}), got shape {X_new.shape}")
@@ -877,8 +636,8 @@ def parse_precomputed_query(
         M = G.shape[0]
         if M == 0:
             return (
-                torch.empty((0, k_eff), device=device, dtype=torch.long),
-                torch.empty((0, k_eff), device=device, dtype=torch.float32),
+                xp.empty((0, k_eff), device=device, dtype=xp.long),
+                xp.empty((0, k_eff), device=device, dtype=xp.float32),
                 None,
             )
         if G.nnz > 0:
@@ -886,6 +645,7 @@ def parse_precomputed_query(
                 raise ValueError("Input sparse query distance matrix contains NaN or Inf values.")
             if float(G.data.min()) < -1e-7:
                 raise ValueError("Input sparse query distance matrix contains negative distances.")
+        from ._sparse_graph import _extract_csr_topk
         q_idx_np, q_dists_np, q_valid_np = _extract_csr_topk(
             G.indptr.astype(np.int64, copy=False),
             G.indices.astype(np.int64, copy=False),
@@ -897,9 +657,9 @@ def parse_precomputed_query(
         q_dists_np = (q_dists_np * s_inv).astype(np.float32)
         all_valid = bool(q_valid_np.all())
         return (
-            torch.as_tensor(q_idx_np, device=device, dtype=torch.long),
-            torch.as_tensor(q_dists_np, device=device, dtype=torch.float32),
-            None if all_valid else torch.as_tensor(q_valid_np, device=device, dtype=torch.bool),
+            xp.as_tensor(q_idx_np, device=device, dtype=xp.long),
+            xp.as_tensor(q_dists_np, device=device, dtype=xp.float32),
+            None if all_valid else xp.as_tensor(q_valid_np, device=device, dtype=xp.bool),
         )
 
     D_raw = np.asarray(X_new)
@@ -911,8 +671,8 @@ def parse_precomputed_query(
     M = D_arr.shape[0]
     if M == 0:
         return (
-            torch.empty((0, k_eff), device=device, dtype=torch.long),
-            torch.empty((0, k_eff), device=device, dtype=torch.float32),
+            xp.empty((0, k_eff), device=device, dtype=xp.long),
+            xp.empty((0, k_eff), device=device, dtype=xp.float32),
             None,
         )
     if np.isnan(D_arr).any():
@@ -941,7 +701,7 @@ def parse_precomputed_query(
         q_dists_np = q_dists_np * s_inv
     all_valid = bool(q_valid_np.all())
     return (
-        torch.as_tensor(q_idx_np, device=device, dtype=torch.long),
-        torch.as_tensor(q_dists_np.astype(np.float32), device=device, dtype=torch.float32),
-        None if all_valid else torch.as_tensor(q_valid_np, device=device, dtype=torch.bool),
+        xp.as_tensor(q_idx_np, device=device, dtype=xp.long),
+        xp.as_tensor(q_dists_np.astype(np.float32), device=device, dtype=xp.float32),
+        None if all_valid else xp.as_tensor(q_valid_np, device=device, dtype=xp.bool),
     )

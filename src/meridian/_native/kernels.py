@@ -1,0 +1,142 @@
+"""The finite set of CUDA units for a 2D map and all later fits or calls.
+
+Compile before retaining a context on this thread. Array sizes enter
+as arguments, not source. Build the warp-sized storage tiles
+for the rank and placement kernels up to the search block limit.
+"""
+
+from .order import _ORDER, _SCAN
+from .products import _MATH
+from .element import _ELEMENT
+from .reduce import _REDUCE
+from .krylov import _KRY
+from .rows import _ROWS
+from .index import _INDEX
+from .sampling import _DRAWS
+from .select import _LOOKUP
+
+
+def units():
+    from .. import _opt_cuda as opt
+    from .. import _cuda, _charts_cuda, _graph_cuda
+
+    for src in (
+        _ORDER,
+        _SCAN,
+        _MATH,
+        _ROWS,
+        _ELEMENT,
+        _REDUCE,
+        _KRY,
+        _INDEX,
+        _DRAWS,
+        _LOOKUP,
+        _cuda._SELECT,
+        _graph_cuda._SEARCH,
+    ):
+        yield src, False
+    yield _charts_cuda._SOURCE, True
+    for src in (
+        opt._EXACT_CAUCHY_2D_SRC,
+        opt._CSR_ATT_2D_SRC,
+        opt._JACOBS_STEP_SRC,
+        opt._BARY_MOM_SRC,
+        opt._POP_GRAD_COL_SRC,
+        opt._BARY_REDUCE_SRC,
+        opt._BARY_SPREAD_SRC,
+        opt._CIC_SCATTER_2D_SRC,
+        opt._CIC_GATHER_2D_Z_SRC,
+        opt._RFFT_SPEC_2D_SRC,
+        opt._BARY_VAR_SRC,
+        opt._LMC_STATS_2D_COL_SRC,
+        opt._LMC_GRAD_BAL_2D_COL_SRC,
+        opt._PATCH_GRAD_2D_SRC,
+        opt._CIC_GATHER_2D_SRC,
+        opt._LMC_STATS_2D_SRC,
+        opt._LMC_GRAD_BAL_2D_SRC,
+    ):
+        yield src, True
+    from .. import _allrows, _moves, _calibrate_cuda, _edge_storage, _far_links
+    from .. import _affine, _stream, _patch_reduce, _repulsion_cuda, _target_builder, _targets_cuda
+    from .. import _screen as near, _tickets as far
+
+    for src in (
+        _repulsion_cuda._BOUNDARY,
+        _affine._READ,
+        _moves._SRC,
+        _calibrate_cuda._SRC,
+        _target_builder._SRC,
+        near._RANK,
+        _stream._BACK,
+        _stream._READ,
+    ):
+        yield src, False
+    for src in (
+        _edge_storage._PACK,
+        _far_links._SRC,
+        _repulsion_cuda._SRC,
+        _allrows._SRC,
+        _graph_cuda._SRC,
+        _targets_cuda._SRC,
+    ):
+        yield src, True
+    from .. import _ranks, _relax, _place, _arrays
+
+    yield _relax._SRC, True
+    # Each fit searches 4k points. The full rank ladder on the largest
+    # supported neighbourhood bounds the point and column arrays.
+    largest = _arrays.SEARCH_WIDTH // 4
+    n = _ranks.edge(4 * largest)[1] + 2
+    _, cols, _ = _ranks.ladder(n, largest, 4 * largest)
+    for width in range(_cuda.WARP, _cuda.capacity(len(cols)) + 1, _cuda.WARP):
+        yield _ranks.source((), range(width)), False
+    for k in range(_cuda.WARP, _cuda.capacity(largest) + 1, _cuda.WARP):
+        for src in _place.kernel_sources(n, k):
+            yield src, False
+    split = _targets_cuda._CHANGES.replace("COUNT_OFFERS", str(_moves._TRIES))
+    yield split, True
+    for slot in ("int", "long long"):
+        yield (
+            _patch_reduce._SRC.replace("BLOCK_SIZE", str(_patch_reduce._BATCH)).replace(
+                "SLOT_TYPE", slot
+            ),
+            False,
+        )
+    yield near._DISTANCE, False
+    yield far._SCALAR, False
+    yield far._SCAN, False
+    for chunks in range(2, near._CACHE_BLOCKS + 2, 2):
+        yield near._screen_source(chunks), False
+    for k in (32, 64, 128, 256):
+        yield near._merge_source(k), False
+    for s in (8, 16, 32):
+        yield far._pick_source(s), False
+
+
+def binary_name(arch, entry):
+    """The same source compiled for different targets or math modes is different code."""
+    from hashlib import sha256
+    from .driver import options
+
+    source, fast = entry
+    return sha256(b"\0".join((*options(arch, fast), source.encode()))).hexdigest()
+
+
+def installed(arch, required):
+    """Read only the wheel's own immutable CUDA images. Editable installs
+    and other architectures can compile the same units from source."""
+    from pathlib import Path
+
+    path = Path(__file__).with_name(f"sm_{int(arch)}.zip")
+    if not path.is_file():
+        return {}
+    from zipfile import ZipFile
+    import numpy as np
+
+    with ZipFile(path) as archive:
+        keys = {binary_name(arch, k): k for k in required}
+        stored = set(archive.namelist())
+        return {
+            entry: np.frombuffer(archive.read(name), dtype=np.uint8)
+            for name, entry in keys.items() if name in stored
+        }

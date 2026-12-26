@@ -1,7 +1,7 @@
 """Moves of whole pieces of a map along their links, kept when the objective falls (2-D maps)."""
 from __future__ import annotations
 
-import torch
+from . import _arrays as xp
 
 from ._edge_storage import _VIEWS, edges, outgoing, select
 from ._opt_cuda import _launch_ex
@@ -108,31 +108,31 @@ class Moves:
 
     def __init__(self, graph, links, order, *, seed: int):
         self.graph, self.links, self.order = graph, links, order
-        self.gen = torch.Generator(device=graph.idx.device).manual_seed(int(seed) + 59)
+        self.gen = xp.Generator(device=graph.idx.device).manual_seed(int(seed) + 59)
 
-    @torch.no_grad()
-    def pieces(self, Y: torch.Tensor, reach2: float) -> tuple[torch.Tensor, torch.Tensor]:
+    @xp.no_grad()
+    def pieces(self, Y: xp.Tensor, reach2: float) -> tuple[xp.Tensor, xp.Tensor]:
         N, dev = len(Y), Y.device
-        parent = torch.arange(N, device=dev, dtype=torch.int32)
+        parent = xp.arange(N, device=dev, dtype=xp.int32)
         if dev.type == "cuda":
             _run(b"join", (Y, *outgoing(self.graph), parent), (N, self.graph.k, float(reach2)), N * _JOIN)
         else:
             _run(b"join", (Y, self.graph.idx, parent), (N, self.graph.k, float(reach2)), N)
         _run(b"flatten", (parent,), (N,), N)
-        root = parent == torch.arange(N, device=dev, dtype=torch.int32)
-        piece = (root.cumsum(0) - 1)[parent.long()].to(torch.int32)
-        return piece, torch.bincount(piece)
+        root = parent == xp.arange(N, device=dev, dtype=xp.int32)
+        piece = (root.cumsum(0) - 1)[parent.long()].to(xp.int32)
+        return piece, xp.bincount(piece)
 
-    @torch.no_grad()
+    @xp.no_grad()
     def __call__(self, Y, vel, push, scales, count: float, rho: float, far: list[float], w_order: float) -> int:
         graph, links, gen, N, dev = self.graph, self.links, self.gen, len(Y), Y.device
         piece, size = self.pieces(Y, graph.k / count)
         P = len(size)
-        center = torch.zeros((P, 2), device=dev).index_add_(0, piece, Y) / size[:, None]
-        spread = torch.zeros(P, device=dev).index_add_(0, piece, (Y - center.index_select(0, piece)).square().sum(1)) / size
+        center = xp.zeros((P, 2), device=dev).index_add_(0, piece, Y) / size[:, None]
+        spread = xp.zeros(P, device=dev).index_add_(0, piece, (Y - center.index_select(0, piece)).square().sum(1)) / size
         radius = (2.0 * spread + 1.0 / count).sqrt_()
         free = (size <= min(count, _LARGEST)) & (size < N)
-        bold = torch.rand(P, device=dev, generator=gen) < 0.5                                    # two pieces must not swap places: the other half goes only to pieces that stay
+        bold = xp.rand(P, device=dev, generator=gen) < 0.5                                    # two pieces must not swap places: the other half goes only to pieces that stay
         row = free.index_select(0, piece).nonzero().squeeze(1)
         n = len(row)
         if n == 0:
@@ -140,16 +140,16 @@ class Moves:
         total_pieces = P
         active = free.nonzero().squeeze(1)
         P = len(active)
-        renumber = torch.full_like(size, -1, dtype=torch.int32)
-        renumber[active] = torch.arange(P, dtype=torch.int32, device=dev)
+        renumber = xp.full_like(size, -1, dtype=xp.int32)
+        renumber[active] = xp.arange(P, dtype=xp.int32, device=dev)
         piece = renumber.index_select(0, piece)
         center, radius, size, bold = center[active], radius[active], size[active], bold[active]
         del renumber, spread, free
 
         row = row[piece[row].argsort(stable=True)]
-        of, row32 = piece[row].long(), row.to(torch.int32)
-        ends = torch.zeros(P + 1, device=dev, dtype=torch.int32)
-        ends[1:] = torch.bincount(of, minlength=P).cumsum(0)
+        of, row32 = piece[row].long(), row.to(xp.int32)
+        ends = xp.zeros(P + 1, device=dev, dtype=xp.int32)
+        ends[1:] = xp.bincount(of, minlength=P).cumsum(0)
         A = Y[row].contiguous()
         if self.order is not None:
             own = self.order.own(count)
@@ -159,30 +159,37 @@ class Moves:
         now = [(0.0, 1.0)] * links.levels if scales is None else scales.now
         far = far or [0.0] * links.levels
         far_mass = sum(far)
-        weight, kept, width2 = (torch.tensor(v, device=dev, dtype=torch.float32) if links.levels else None for v in (far, [w / rho for w, _ in now], [s * s for _, s in now]))
+        weight, kept, width2 = (xp.tensor(v, device=dev, dtype=xp.float32) if links.levels else None for v in (far, [w / rho for w, _ in now], [s * s for _, s in now]))
         shape = (links.to.shape[1], links.s) if links.levels else (0, 1)
 
         if dev.type == "cuda":
             table = links.arrays() if links.levels else (None,) * 5
-            steps, has = torch.zeros((_TRIES, P, 2), device=dev), torch.zeros((_TRIES, P), device=dev, dtype=torch.bool)
-            for t in range(_TRIES):
-                target = select(graph, row32, torch.randint(0, graph.k, (n,), device=dev, generator=gen))
-                if far_mass > 0.0:
-                    level = torch.multinomial(weight, n, replacement=True, generator=gen)
-                    other = links.select(row, level * links.s + torch.randint(0, links.s, (n,), device=dev, generator=gen))
-                    target = torch.where(torch.rand(n, device=dev, generator=gen) < far_mass / (1.0 + far_mass), other, target)
-                    del level, other
-                ticket = (torch.randint(0, 1 << 31, (n,), device=dev, generator=gen) << 32) + torch.arange(n, device=dev)
-                to = piece[target]                                                               # -1: a piece that stays
-                ticket = torch.where((to != of) & (bold[of] | (to < 0)), ticket, -1)
-                drawn = torch.full((P,), -1, device=dev, dtype=torch.int64).scatter_reduce_(0, of, ticket, "amax")
-                has[t] = drawn >= 0
-                target = target[(drawn & 0xFFFFFFFF).clamp_max_(n - 1)]
-                del ticket, drawn, to
-                angle = 2.0 * torch.pi * torch.rand(total_pieces, device=dev, generator=gen)[active]
-                steps[t] = (Y.index_select(0, target) + radius[:, None] * torch.stack([angle.cos(), angle.sin()], 1) - center) * has[t][:, None]
-            del center, radius, angle, target, active
-            change = torch.empty((_TRIES, n), device=dev)
+            steps, has = xp.zeros((_TRIES, P, 2), device=dev), xp.zeros((_TRIES, P), device=dev, dtype=xp.bool)
+            if xp.native():
+                distribution = xp.categorical_table(weight, n) if far_mass > 0.0 else None
+                gen.source.displacements(graph, links, row32, piece, bold, active, total_pieces,
+                                  Y, center, radius, distribution, far_mass, steps, has)
+                del distribution
+            else:
+                for t in range(_TRIES):
+                    target = select(graph, row32, xp.randint(0, graph.k, (n,), device=dev, generator=gen))
+                    if far_mass > 0.0:
+                        level = xp.multinomial(weight, n, replacement=True, generator=gen)
+                        other = links.select(row, level * links.s + xp.randint(0, links.s, (n,), device=dev, generator=gen))
+                        target = xp.where(xp.rand(n, device=dev, generator=gen) < far_mass / (1.0 + far_mass), other, target)
+                        del level, other
+                    ticket = (xp.randint(0, 1 << 31, (n,), device=dev, generator=gen) << 32) + xp.arange(n, device=dev)
+                    to = piece[target]                                                               # -1: a piece that stays
+                    ticket = xp.where((to != of) & (bold[of] | (to < 0)), ticket, -1)
+                    drawn = xp.full((P,), -1, device=dev, dtype=xp.int64).scatter_reduce_(0, of, ticket, "amax")
+                    has[t] = drawn >= 0
+                    target = target[(drawn & 0xFFFFFFFF).clamp_max_(n - 1)]
+                    del ticket, drawn, to
+                    angle = 2.0 * xp.pi * xp.rand(total_pieces, device=dev, generator=gen)[active]
+                    steps[t] = (Y.index_select(0, target) + radius[:, None] * xp.stack([angle.cos(), angle.sin()], 1) - center) * has[t][:, None]
+                del angle, target
+            del center, radius, bold, active
+            change = xp.empty((_TRIES, n), device=dev)
             first, last = ends[of], ends[of + 1]
             _run(b"link_change", (Y, steps, row32, piece, *edges(graph), *table, weight, kept, width2, change),
                  (n, graph.k, *shape, P, float(rho)), 32 * n)
@@ -193,44 +200,38 @@ class Moves:
                 push.add_scales(Y, now, A, row, steps, of, first, last, change)
             if self.order is not None:
                 self.order.locate_patches(Y)
-                if getattr(self.order.targets, "pool", None) is None:
-                    for t in range(_TRIES):
-                        B = (A + steps[t][of]).contiguous()
-                        change[t].addcmul_(share[of], self.order.change(A, B, row32), value=0.5 * w_order)
-                else:
-                    values = self.order.targets.trials(A, steps, of, row32, self.order.z, self.order.v)
-                    for t in range(_TRIES):
-                        change[t].addcmul_(share[of], values[t].mul_(self.order.w_row), value=0.5 * w_order)
-                    del values
+                values = self.order.targets.trials(A, steps, of, row32, self.order.z, self.order.v)
+                change.addcmul_(share[of], values.mul_(self.order.w_row), value=0.5 * w_order)
+                del values
         else:
             table = (links.to, links.ptr, links.rev, links.rev_level) if links.levels else (None,) * 4
             m = _TRIES
             while m > 1 and m * n > _AT_ONCE:
                 m //= 2
             parts = range(0, _TRIES, m)
-            steps, has = torch.zeros((_TRIES, P, 2), device=dev), torch.zeros((_TRIES, P), device=dev, dtype=torch.bool)
-            rand = lambda *sh: torch.rand(sh, device=dev, generator=gen)
-            some = lambda high: torch.randint(0, high, (m, n), device=dev, generator=gen)
+            steps, has = xp.zeros((_TRIES, P, 2), device=dev), xp.zeros((_TRIES, P), device=dev, dtype=xp.bool)
+            rand = lambda *sh: xp.rand(sh, device=dev, generator=gen)
+            some = lambda high: xp.randint(0, high, (m, n), device=dev, generator=gen)
             for t in parts:
                 target = graph.idx[row, some(graph.k)]
                 if far_mass > 0.0:
-                    level = torch.multinomial(weight, m * n, replacement=True, generator=gen).view(m, n)
-                    target = torch.where(rand(m, n) < far_mass / (1.0 + far_mass), links.to[row, level * links.s + some(links.s)], target)
+                    level = xp.multinomial(weight, m * n, replacement=True, generator=gen).view(m, n)
+                    target = xp.where(rand(m, n) < far_mass / (1.0 + far_mass), links.to[row, level * links.s + some(links.s)], target)
                     del level
-                ticket = (some(1 << 31) << 32) + torch.arange(n, device=dev)
+                ticket = (some(1 << 31) << 32) + xp.arange(n, device=dev)
                 to = piece[target]
-                ticket = torch.where((to != of) & (bold[of] | (to < 0)), ticket, -1)
-                drawn = torch.full((m, P), -1, device=dev, dtype=torch.int64).scatter_reduce_(1, of.expand(m, n), ticket, "amax")
+                ticket = xp.where((to != of) & (bold[of] | (to < 0)), ticket, -1)
+                drawn = xp.full((m, P), -1, device=dev, dtype=xp.int64).scatter_reduce_(1, of.expand(m, n), ticket, "amax")
                 has[t:t + m] = drawn >= 0
                 target = target.gather(1, (drawn & 0xFFFFFFFF).clamp_max_(n - 1))
                 del ticket, drawn, to
-                angle = 2.0 * torch.pi * rand(m, total_pieces)[:, active]
-                steps[t:t + m] = (Y[target] + radius[:, None] * torch.stack([angle.cos(), angle.sin()], 2) - center) * has[t:t + m, :, None]
+                angle = 2.0 * xp.pi * rand(m, total_pieces)[:, active]
+                steps[t:t + m] = (Y[target] + radius[:, None] * xp.stack([angle.cos(), angle.sin()], 2) - center) * has[t:t + m, :, None]
             del center, radius, angle, target, active
-            change, part = torch.empty((_TRIES, n), device=dev), torch.empty(m * n, device=dev)
-            part_c = torch.empty(m * n, device=dev)
+            change, part = xp.empty((_TRIES, n), device=dev), xp.empty(m * n, device=dev)
+            part_c = xp.empty(m * n, device=dev)
             rows, From = row.repeat(m), A.repeat(m, 1)
-            rows32, block = rows.to(torch.int32), n * torch.arange(m, device=dev, dtype=torch.int32)[:, None]
+            rows32, block = rows.to(xp.int32), n * xp.arange(m, device=dev, dtype=xp.int32)[:, None]
             first, last = (ends[of] + block).view(-1), (ends[of + 1] + block).view(-1)
             places = lambda: ((slice(t, t + m), (A + steps[t:t + m, of]).view(-1, 2).contiguous()) for t in parts)
             for t, B in places():
@@ -252,10 +253,10 @@ class Moves:
                 self.order.locate_patches(Y)
                 for t, B in places():
                     change[t].addcmul_(share[of], self.order.change(From, B, rows32).view(m, n), value=0.5 * w_order)
-        total = torch.zeros((_TRIES, P), device=dev).index_add_(1, of, change).masked_fill_(~has, 0.0)
+        total = xp.zeros((_TRIES, P), device=dev).index_add_(1, of, change).masked_fill_(~has, 0.0)
         del change, has
         best, which = total.min(0)
         moved = (best < 0.0)[of]
-        Y[row] = torch.where(moved[:, None], A + steps[which, torch.arange(P, device=dev)][of], A)
+        Y[row] = xp.where(moved[:, None], A + steps[which, xp.arange(P, device=dev)][of], A)
         vel[row] *= ~moved[:, None]
         return int(moved.sum())

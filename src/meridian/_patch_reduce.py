@@ -7,7 +7,7 @@ one cross-warp addition per column rather than one for every membership.
 """
 from __future__ import annotations
 
-import torch
+from . import _arrays as xp
 
 from ._opt_cuda import _launch_ex
 
@@ -73,20 +73,20 @@ class Projection:
         self.patch_count, self.k, self.B = patches, idx.shape[1], B.contiguous()
         self.idx = idx.int().contiguous()
         self.slots = self.idx.flatten().argsort(stable=True)
-        if self.slots.numel() <= torch.iinfo(torch.int32).max:
+        if self.slots.numel() <= xp.iinfo(xp.int32).max:
             self.slots = self.slots.int()
-        kind = "int" if self.slots.dtype == torch.int32 else "long long"
+        kind = "int" if self.slots.dtype == xp.int32 else "long long"
         self.source = _SRC.replace("BLOCK_SIZE", str(_BATCH)).replace("SLOT_TYPE", kind)
-        counts = torch.bincount(self.idx.flatten(), minlength=patches)
-        self.ends = torch.zeros(patches + 1, dtype=torch.long, device=idx.device)
+        counts = xp.bincount(self.idx.flatten(), minlength=patches)
+        self.ends = xp.zeros(patches + 1, dtype=xp.long, device=idx.device)
         self.ends[1:] = counts.cumsum(0)
         spans = (counts + _BATCH - 1) // _BATCH
-        patch = torch.repeat_interleave(spans)
-        offset = torch.arange(len(patch), device=idx.device) - (spans.cumsum(0)-spans)[patch]
-        self.jobs = torch.stack((patch, offset), 1).int().contiguous()
+        patch = xp.repeat_interleave(spans)
+        offset = xp.arange(len(patch), device=idx.device) - (spans.cumsum(0)-spans)[patch]
+        self.jobs = xp.stack((patch, offset), 1).int().contiguous()
 
     def _reduce(self, values, mode):
-        out = torch.zeros((self.patch_count, (4, 2, 1)[mode]), device=values.device, dtype=torch.float64)
+        out = xp.zeros((self.patch_count, (4, 2, 1)[mode]), device=values.device, dtype=xp.float64)
         tensors = values.contiguous(), self.B, self.slots, self.ends, self.jobs, out
         if not _launch_ex(self.source, b"project", tensors, (self.k, mode), len(self.jobs), 256):
             raise RuntimeError("CUDA kernel launch failed")
@@ -94,11 +94,12 @@ class Projection:
 
     def locate(self, Y, inv_mass, z, var):
         moments = self._reduce(Y, 0)
-        mass = moments[:, 3]
-        inv = torch.where(mass > 1e-12, mass.reciprocal(), inv_mass.double())
-        center = moments[:, :2] * inv[:, None]
-        z.copy_(center)
-        var.copy_((moments[:, 2] * inv - center.square().sum(1)).clamp_min_(0.0))
+        args = moments, inv_mass, z, var
+        if xp.native():
+            from ._native.commands import emit
+            emit(_center, args)
+        else:
+            _center(*args)
 
     def average(self, Y, inv_mass, out):
         out.copy_(self._reduce(Y, 1) * inv_mass[:, None])
@@ -111,3 +112,11 @@ class Projection:
         args = len(out), self.k, patch.numel() // self.patch_count, float(kept), float(share)
         if not _launch_ex(self.source, b"from_patches", tensors, args, (len(out)+255)//256, 256):
             raise RuntimeError("CUDA kernel launch failed")
+
+
+def _center(moments, inv_mass, z, var):
+    mass = moments[:, 3]
+    inv = xp.where(mass > 1e-12, mass.reciprocal(), inv_mass.double())
+    center = moments[:, :2] * inv[:, None]
+    z.copy_(center)
+    var.copy_((moments[:, 2] * inv - center.square().sum(1)).clamp_min_(0.0))

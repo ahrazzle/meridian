@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import ctypes
 
-import torch
+from . import _arrays as xp
 
 from ._opt_cuda import _launch_ex
 
@@ -177,14 +177,14 @@ def _encode(ids, weights, ptr, n, k):
     count = int(ids.numel())
     page = upper = None
     if n > 1 << 16 and count:
-        page = torch.empty(((count + 31) // 32, 2), device=ids.device, dtype=torch.int32)
+        page = xp.empty(((count + 31) // 32, 2), device=ids.device, dtype=xp.int32)
         _run(b"exceptions", (ids, ptr, page), (n, k, ctypes.c_int64(count)), count)
         end = page[:, 1].cumsum(0)
         total_upper = int(end[-1])
         if total_upper >= 1 << 32:
             return None
-        upper = torch.empty(total_upper, dtype=torch.uint8, device=ids.device)
-        page[:, 1] = (end - page[:, 1]).to(torch.int32)
+        upper = xp.empty(total_upper, dtype=xp.uint8, device=ids.device)
+        page[:, 1] = (end - page[:, 1]).to(xp.int32)
     _run(b"encode", (ids, weights, page, upper), (ctypes.c_int64(count),), count)
     return page, upper
 
@@ -214,7 +214,7 @@ def edges(graph):
 
 
 def select(graph, row, slot):
-    target = torch.empty_like(row)
+    target = xp.empty_like(row)
     _run(b"select_rows", (*outgoing(graph), row, slot, target), (len(row), graph.k), len(row))
     return target
 
@@ -233,6 +233,6 @@ def attract(graph, Y, out):
 
 
 def row_mass(graph):
-    out = torch.empty((graph.N,), device=graph.idx.device, dtype=torch.float32)
+    out = xp.empty((graph.N,), device=graph.idx.device, dtype=xp.float32)
     _run(b"row_mass", (*edges(graph), out), (graph.N, graph.k), graph.N*32)
     return out

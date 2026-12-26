@@ -12,13 +12,33 @@ from __future__ import annotations
 import math
 import mmap
 
-import torch
+from . import _arrays as xp
 
 from ._cuda import _checked
+from ._population import _MAX_BLEND_DEPTHS
 
 
 class HostMemoryShortage(RuntimeError):
     """Raised when host memory mapping or CUDA host registration cannot be satisfied."""
+
+
+def _mapping(result, operation):
+    # CUDA reports earlier asynchronous *execution* failures on the next
+    # API call, too. Do not mistake a bad launch or an invalid context
+    # for denied page locking. These are CUDA_ERROR_OUT_OF_MEMORY,
+    # MAP_FAILED, OPERATING_SYSTEM, NOT_PERMITTED and NOT_SUPPORTED.
+    if int(result[0]) in (2, 205, 304, 800, 801):
+        raise HostMemoryShortage(f"host memory {operation} refused: CUDA {result[0]}")
+    return _checked(result)
+
+
+def require_host(size):
+    from .meridian import free_memory
+    free = free_memory()
+    if size > free:
+        raise HostMemoryShortage(
+            f"host memory for streamed rows needs at least {size:,} more bytes; {int(free):,} are free"
+        )
 
 
 class Pointer:
@@ -59,14 +79,17 @@ class Transfer:
     """Own the registrations, staging buffers and both sides of each fence."""
 
     def __init__(self, device, capacity=1 << 27):
-        from cuda.bindings import driver
+        if xp.native():
+            from ._native import ffi as driver
+        else:
+            from cuda.bindings import driver
         self.driver, self.device = driver, device
-        self.stream = torch.cuda.current_stream(device)
-        self.dma = torch.cuda.Stream(device=device)
+        self.stream = xp.cuda.current_stream(device)
+        self.dma = xp.cuda.Stream(device=device)
         self.capacity = int(capacity)
         self.slots = [None, None]
-        self.before = [torch.cuda.Event() for _ in self.slots]
-        self.after = [torch.cuda.Event() for _ in self.slots]
+        self.before = [xp.cuda.Event() for _ in self.slots]
+        self.after = [xp.cuda.Event() for _ in self.slots]
         self.index = 0
         self.live = {}
         self.peak = self.reserved = self.sent = 0
@@ -90,7 +113,7 @@ class Transfer:
         except RuntimeError as exc:
             if not pool.speculative or not allocation_failure(exc):
                 raise
-        torch.cuda.empty_cache()
+        xp.cuda.empty_cache()
         with cls(device) as plain:
             plain.cache_enabled = False
             return fit(plain)
@@ -111,7 +134,7 @@ class Transfer:
             self.join()
         finally:
             err = None
-            with torch.cuda.device(self.device):
+            with xp.cuda.device(self.device):
                 for t in list(self.live.values()):
                     try:
                         self._drop(t)
@@ -134,48 +157,62 @@ class Transfer:
     def available(self):
         if not self.cache_enabled:
             return 0
-        mem = torch.cuda
+        mem = xp.cuda
         return mem.mem_get_info(self.device)[0] + mem.memory_reserved(self.device) - mem.memory_allocated(self.device)
 
     def host(self, shape, dtype):
         """One page-aligned mapping per table. Tensor views retain their storage."""
         size = math.prod(shape)
-        n = size * torch.empty((), dtype=dtype, device='cpu').element_size()
+        n = size * xp.empty((), dtype=dtype, device='cpu').element_size()
         if not n:
-            return Table(self.device, torch.empty(shape, dtype=dtype, device='cpu'), 0)
+            return Table(self.device, xp.empty(shape, dtype=dtype, device='cpu'), 0)
+        require_host(n)
         try:
             if hasattr(mmap, "MAP_PRIVATE") and hasattr(mmap, "MAP_ANONYMOUS"):
                 mem = mmap.mmap(-1, n, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
             else:
                 mem = mmap.mmap(-1, n)
-        except OSError as exc:
+        except (MemoryError, OSError) as exc:
             raise HostMemoryShortage(f"main memory mapping failed ({exc})") from exc
-        h = torch.frombuffer(mem, dtype=dtype, count=size).view(shape)
+        h = xp.frombuffer(mem, dtype=dtype, count=size).view(shape)
         p = h.data_ptr()
-        with torch.cuda.device(self.device):
+        with xp.cuda.device(self.device):
             try:
-                _checked(self.driver.cuMemHostRegister(p, n, 2))  # CU_MEMHOSTREGISTER_DEVICEMAP
-            except BaseException as exc:
+                _mapping(self.driver.cuMemHostRegister(p, n, 2), "registration")  # CU_MEMHOSTREGISTER_DEVICEMAP
+            except BaseException:
                 del h
                 mem.close()
-                if isinstance(exc, RuntimeError):
-                    raise HostMemoryShortage(f"host memory registration failed ({exc})") from exc
                 raise
             try:
-                addr = int(_checked(self.driver.cuMemHostGetDevicePointer(p, 0)))
-            except BaseException as exc:
+                addr = int(_mapping(self.driver.cuMemHostGetDevicePointer(p, 0), "address lookup"))
+            except BaseException:
                 try:
                     _checked(self.driver.cuMemHostUnregister(p))
                 finally:
                     del h
                     mem.close()
-                if isinstance(exc, RuntimeError):
-                    raise HostMemoryShortage(f"host device pointer lookup failed ({exc})") from exc
                 raise
+        if xp.native():
+            h._pin = mem
         self.live[p] = t = Table(self.device, h, addr)
         self.reserved += n
         self.peak = max(self.peak, self.reserved)
         return t
+
+    def check_pending(self, graph, links, targets):
+        """Before allocating any targets, include every pending graph table.
+
+        Indices, probabilities and the feature table are already resident.
+        In the worst case every near edge is one-way: two weight bytes,
+        a one-way flag, four source bytes and two reverse weight bytes.
+        A far edge has a four-byte source and one byte for the level,
+        plus a four-byte destination if we have not yet mapped it.
+        """
+        extra = 9 * graph.N * graph.k
+        if links.levels:
+            width = 5 if isinstance(links.to, Table) else 9
+            extra += width * math.prod(links.to.shape)
+        require_host(targets + extra)
 
     def save(self, x):
         t = self.host(x.shape, x.dtype)
@@ -187,18 +224,20 @@ class Transfer:
         if p and self.live.get(p) is t:
             _checked(self.driver.cuMemHostUnregister(p))
             del self.live[p]
+            if xp.native():
+                t.host._pin = None
             self.reserved -= len(t) * t.width
             t.addr = 0
 
     def drop(self, *tables):
         self.join()
-        with torch.cuda.device(self.device):
+        with xp.cuda.device(self.device):
             for t in tables:
                 self._drop(t)
 
     def consume(self, pages, visit):
         """Copy and consume pages in row order. Only `visit` uses the map."""
-        if torch.cuda.current_stream(self.device) != self.stream:
+        if xp.cuda.current_stream(self.device) != self.stream:
             raise RuntimeError('Transfer and consumer must use the same CUDA stream')
         for key, src, total in pages:
             if total > self.capacity:
@@ -207,18 +246,18 @@ class Transfer:
             slot = self.index % len(self.slots)
             buf = self.slots[slot]
             if buf is None:
-                self.slots[slot] = buf = torch.empty(self.capacity, device=self.device, dtype=torch.uint8)
+                self.slots[slot] = buf = xp.empty(self.capacity, device=self.device, dtype=xp.uint8)
                 self.after[slot].record(self.stream)
             self.dma.wait_event(self.after[slot])
             tip, args = 0, []
-            with torch.cuda.stream(self.dma):
+            with xp.cuda.stream(self.dma):
                 for t, a, b in src:
                     if t.copy is not None:
                         args.append(Pointer(t.device, t.data_ptr() + a))
                         continue
                     dst = buf[tip:tip+b-a]
                     if len(dst):
-                        dst.copy_(t.host.view(-1).view(torch.uint8)[a:b], non_blocking=True)
+                        dst.copy_(t.host.view(-1).view(xp.uint8)[a:b], non_blocking=True)
                     # The far-link decoder uses a nonzero level address as
                     # the format tag even on pages with no incoming links.
                     args.append(dst if len(dst) else buf)
@@ -271,7 +310,7 @@ class Transfer:
                     lv['fit'], lv['fresh'] = fit, fresh
                 if targets is not None and hasattr(targets, 'root'):
                     targets.root = restore_root
-                torch.cuda.empty_cache()
+                xp.cuda.empty_cache()
             return run(Y, graph, links, **kw)
         return attempt
 
@@ -288,7 +327,7 @@ class Transfer:
 
 
 def allocation_failure(exc):
-    return isinstance(exc, torch.cuda.OutOfMemoryError) or any(
+    return xp.allocation_error(exc) or any(
         s in str(exc).lower() for s in ('cufft_alloc_failed', 'out of memory', 'cuda_error_out_of_memory')
     )
 
@@ -373,26 +412,38 @@ def _transpose(pool, to, *, flags=None, prob=None, stride=1):
 
     n, k = to.shape
     dev = to.device
-    ptr = torch.zeros(n+1, device=dev, dtype=torch.int64)
-    cursor = torch.zeros(n, device=dev, dtype=torch.int64)
+    ptr = xp.zeros(n+1, device=dev, dtype=xp.int64)
+    cursor = xp.zeros(n, device=dev, dtype=xp.int64)
     launch(b"counts", (to, flags, cursor), (n, k), n*k)
-    torch.cumsum(cursor, 0, out=ptr[1:])
+    xp.cumsum(cursor, 0, out=ptr[1:])
     length = int(ptr[-1])
-    rev = pool.host((length,), torch.int32)
-    tag = pool.host((length,), torch.int16 if flags is not None else torch.uint8)
+    # A source stripe contributes a sorted run per target. Appending these
+    # runs visits each edge once, both in memory and from mapped storage.
+    def storage(kind):
+        if pool is None:
+            return xp.empty(length, dtype=kind, device=dev)
+        return pool.host((length,), kind)
+
+    rev = storage(xp.int32)
+    tag = storage(xp.int16 if flags is not None else xp.uint8)
     def scatter(a_rev, a_tag):
         cursor.copy_(ptr[:-1])
         # bound sorting scratch, local indices and synchronisation overhead
-        step = max(1, min(1 << 24, pool.capacity // 8) // k)
+        limit = 1 << 24
+        step = max(1, (limit if pool is None else min(limit, pool.capacity // 8)) // k)
         for a in range(0, n, step):
-            targets = to.host[a:a+step].view(-1).to(dev, non_blocking=True)
+            def stripe(x):
+                if pool is None:
+                    return x[a:a+step].view(-1)
+                return x.host[a:a+step].view(-1).to(dev, non_blocking=True)
+            targets = stripe(to)
             codes = None
             if flags is not None:
-                mask = flags.host[a:a+step].view(-1).to(dev, non_blocking=True)
+                mask = stripe(flags)
                 sel = mask.nonzero().flatten()
                 targets, order = targets[sel].sort(stable=True)
                 src = sel[order]
-                p = prob.host[a:a+step].view(-1).to(dev, non_blocking=True)
+                p = stripe(prob)
                 codes = _encode(0.5 * _decode(p[src]))
             else:
                 targets, src = targets.sort(stable=True)
@@ -402,8 +453,12 @@ def _transpose(pool, to, *, flags=None, prob=None, stride=1):
             launch(b"runs", (targets, cursor), (m, 0), m)
             launch(b"scatter", (targets, cursor, src, codes, a_rev, a_tag), (m, a, k, stride), m)
             launch(b"runs", (targets, cursor), (m, 1), m)
-        if not torch.equal(cursor, ptr[1:]):
+        if not xp.equal(cursor, ptr[1:]):
             raise RuntimeError("Incorrect reverse-edge counts")
+
+    if pool is None:
+        scatter(rev, tag)
+        return ptr, rev, tag
 
     # Stripe sorts append to many destination rows. When there is room,
     # scatter onto the device and issue two contiguous host writes instead
@@ -412,8 +467,8 @@ def _transpose(pool, to, *, flags=None, prob=None, stride=1):
     if length*(rev.width+tag.width) + scratch*64 <= pool.available():
         r = t = None
         try:
-            r = torch.empty(length, device=dev, dtype=rev.host.dtype)
-            t = torch.empty(length, device=dev, dtype=tag.host.dtype)
+            r = xp.empty(length, device=dev, dtype=rev.host.dtype)
+            t = xp.empty(length, device=dev, dtype=tag.host.dtype)
             scatter(r, t)
         except RuntimeError as exc:
             if not allocation_failure(exc):
@@ -423,7 +478,7 @@ def _transpose(pool, to, *, flags=None, prob=None, stride=1):
             tag.host.copy_(t, non_blocking=True)
             return ptr, rev, tag
         del r, t
-        torch.cuda.empty_cache()
+        xp.cuda.empty_cache()
     scatter(rev, tag)
     return ptr, rev, tag
 
@@ -437,16 +492,16 @@ def close_graph(graph, pool):
     n, k = graph.N, graph.k
     dev = pool.device
     idx, prob = table(pool, graph.idx), table(pool, graph.p)
-    graph.w = pool.host((n, k), torch.int16)
-    solo = pool.host((n, k), torch.bool)
+    graph.w = pool.host((n, k), xp.int16)
+    solo = pool.host((n, k), xp.bool)
     # Pair comparisons revisit both rows; read directly from mapped host
     # storage only when a second copy of the table cannot fit.
-    first = graph.idx if torch.is_tensor(graph.idx) and graph.idx.is_cuda else idx
-    second = graph.p if torch.is_tensor(graph.p) and graph.p.is_cuda else prob
+    first = graph.idx if xp.is_tensor(graph.idx) and graph.idx.is_cuda else idx
+    second = graph.p if xp.is_tensor(graph.p) and graph.p.is_cuda else prob
     pool.join()
     if first is idx and pool.borrow(6*n*k + pool.capacity):
         first, second = idx[:], prob[:]
-    graph._run(b"symmetrise", (first, second, graph.w, solo, torch.tensor([n*k], device=dev)),
+    graph._run(b"symmetrise", (first, second, graph.w, solo, xp.tensor([n*k], device=dev)),
                (k,), (n*k+255)//256, 256)
     graph.idx, graph.p = idx, None
     del first, second
@@ -480,7 +535,7 @@ class Rows:
 
     def __init__(self, pool, shape):
         self.pool, self.device = pool, pool.device
-        self.dtype = torch.float32
+        self.dtype = xp.float32
         self.shape = shape
         self.source = pool.host(shape, self.dtype)
         self.index = self.cache = None
@@ -512,7 +567,7 @@ class Rows:
         shape = index.shape
         which = index.reshape(-1).long().contiguous()
         n, d = len(which), self.shape[1]
-        out = torch.empty((n, d), device=self.device, dtype=self.dtype)
+        out = xp.empty((n, d), device=self.device, dtype=self.dtype)
         if n and not _launch_ex(_READ, b"gather", (self.source, which, out), (n, d), (n*d+255)//256, 256):
             raise RuntimeError("CUDA kernel launch failed")
         return out.view(*shape, d)
@@ -543,34 +598,35 @@ class Rows:
 
 def _head(x, k, step):
     n = len(x)
-    result = torch.empty((n, k), device=x.device, dtype=x.host.dtype)
+    result = xp.empty((n, k), device=x.device, dtype=x.host.dtype)
     for a in range(0, n, step):
         result[a:a+step].copy_(x[a:a+step][:, :k])
     return result
 
 
-def host_memory_need(n, d, k_local=15, n_macro=None):
+def host_memory_need(n, d, k_local=15, n_macro=None, *, depths=_MAX_BLEND_DEPTHS):
     """Estimated host main memory in bytes needed to stream an (n, d) fit.
 
     Accounts for normalized float32 features, peak symmetrization/transpose near-graph
     tables (idx, p, w, solo, rev, rev_w), far-link tables (to, rev, rev_level), and
-    multi-level quantized global patch-target codes.
+    multi-level quantized global patch-target codes. A standalone estimate
+    must plan for every possible level. A two-phase allocation first plans
+    the common pooled level, then checks the actual hierarchy in full.
     """
     from ._far_links import level_sizes
-    from ._population import _MAX_BLEND_DEPTHS
     k_eff = min(int(k_local), max(1, int(n) - 1))
     k_shell = min(4 * k_eff, max(1, int(n) - 1))
     depth, count = level_sizes(int(n), k_eff)
     if n_macro is None:
         n_macro = min(512, max(16, int(round(math.sqrt(max(int(n), 1))))))
     x_bytes = int(n) * int(d) * 4
-    graph_peak = int(n) * k_shell * 15                         # idx(4)+p(2)+w(2)+solo(1)+rev(4)+rev_w(2)
-    link_bytes = int(n) * depth * count * 9                    # to(4)+rev(4)+rev_level(1)
-    target_bytes = _MAX_BLEND_DEPTHS * int(n) * int(n_macro)   # up to _MAX_BLEND_DEPTHS quantized patch-target tables
+    graph_peak = int(n) * k_shell * 15       # idx(4)+p(2)+w(2)+solo(1)+rev(4)+rev_w(2)
+    link_bytes = int(n) * depth * count * 9  # to(4)+rev(4)+rev_level(1)
+    target_bytes = depths * ((int(n) + 255) // 256 * 256) * ((int(n_macro) + 3) // 4 * 4)
     return max(2 * x_bytes, x_bytes + graph_peak + link_bytes + target_bytes)
 
 
-def possible_reason(n, d, device, grid_size, k_local=15, n_macro=None, main_memory=None):
+def possible_reason(n, d, device, grid_size, k_local=15, n_macro=None, main_memory=None, *, depths=_MAX_BLEND_DEPTHS):
     """Check whether GPU non-pageable map state and host main memory can hold streamed tables.
 
     Returns (ok, reason) where reason is None if ok, else names GPU memory or main memory.
@@ -581,11 +637,11 @@ def possible_reason(n, d, device, grid_size, k_local=15, n_macro=None, main_memo
     side = 1024 if grid_size is None else max(8, int(grid_size))
     # The caller already released the allocator's available cache.
     # A split slab still pinned by another tensor is not free memory.
-    gpu_free = torch.cuda.mem_get_info(device)[0]
+    gpu_free = xp.cuda.mem_get_info(device)[0]
     gpu_need = 3 * n * 2 * 4 + (2 * side) ** 2 * 4
     if gpu_need > gpu_free:
         return False, f"all {n:,} rows need at least {gpu_need / 2**30:.1f} GB of GPU memory even when streamed, {gpu_free / 2**30:.1f} GB are free"
-    host_need = host_memory_need(n, d, k_local=k_local, n_macro=n_macro)
+    host_need = host_memory_need(n, d, k_local=k_local, n_macro=n_macro, depths=depths)
     if main_memory is None:
         from .meridian import free_memory
         main_memory = free_memory()

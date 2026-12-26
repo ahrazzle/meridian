@@ -19,7 +19,7 @@ import pickle
 import threading
 import warnings
 import numpy as np
-import torch
+from . import _arrays as xp
 
 from ._apart import nearest_first
 from ._macro import macro_target, pair_scale
@@ -53,14 +53,14 @@ from .primitives import (
 _CUDA_GRAPH_TLS = threading.local()
 
 
-def _get_cuda_graph_ctx(dev: torch.device):
+def _get_cuda_graph_ctx(dev: xp.device):
     """Return a thread-local (pool, stream) kept alive by a 1-op anchor graph.
 
     Keeping one tiny anchor graph on the pool guarantees PyTorch's caching allocator
     use_count stays >= 1 across repeated capture/reset cycles, preventing both
     per-fit reserved-VRAM growth and PyTorch's pool-reuse assertion.
     """
-    di = dev.index if dev.index is not None else torch.cuda.current_device()
+    di = dev.index if dev.index is not None else xp.cuda.current_device()
     cache = getattr(_CUDA_GRAPH_TLS, "ctx", None)
     if cache is None:
         cache = {}
@@ -68,12 +68,12 @@ def _get_cuda_graph_ctx(dev: torch.device):
     entry = cache.get(di)
     if entry is not None:
         return entry[0], entry[1]
-    with torch.cuda.device(dev):
-        g_pool = torch.cuda.graph_pool_handle()
-        s_cap = torch.cuda.Stream(device=dev)
-        anchor_t = torch.empty(1, device=dev, dtype=torch.float32)
-        anchor_g = torch.cuda.CUDAGraph()
-        with torch.cuda.stream(s_cap):
+    with xp.cuda.device(dev):
+        g_pool = xp.cuda.graph_pool_handle()
+        s_cap = xp.cuda.Stream(device=dev)
+        anchor_t = xp.empty(1, device=dev, dtype=xp.float32)
+        anchor_g = xp.cuda.CUDAGraph()
+        with xp.cuda.stream(s_cap):
             anchor_g.capture_begin(pool=g_pool)
             anchor_t.zero_()
             anchor_g.capture_end()
@@ -82,28 +82,28 @@ def _get_cuda_graph_ctx(dev: torch.device):
 
 
 def _compute_barycenters(
-    Y: torch.Tensor, lm_idx: torch.Tensor, B_vals: torch.Tensor, lm_mass: torch.Tensor
-) -> torch.Tensor:
+    Y: xp.Tensor, lm_idx: xp.Tensor, B_vals: xp.Tensor, lm_mass: xp.Tensor
+) -> xp.Tensor:
     M = lm_mass.shape[0]
     d = Y.shape[1]
-    Z = torch.zeros((M, d), device=Y.device, dtype=Y.dtype)
+    Z = xp.zeros((M, d), device=Y.device, dtype=Y.dtype)
     for c in range(lm_idx.shape[1]):
         Z.index_add_(0, lm_idx[:, c], Y * B_vals[:, c].unsqueeze(1))
-    return Z / torch.clamp(lm_mass, min=1e-8).unsqueeze(1)
+    return Z / xp.clamp(lm_mass, min=1e-8).unsqueeze(1)
 
 
 def _macro_cauchy_grad(
-    Z: torch.Tensor, d_hat: torch.Tensor, W_base: torch.Tensor,
-    r0_override: torch.Tensor | None = None,
+    Z: xp.Tensor, d_hat: xp.Tensor, W_base: xp.Tensor,
+    r0_override: xp.Tensor | None = None,
 ):
     """Scale-invariant Cauchy KL macro gradient used when opt-in compression > 0."""
     from ._macro import pair_scale_tensor
     M0 = Z.shape[0]
-    with torch.no_grad():
+    with xp.no_grad():
         z_norm = (Z * Z).sum(dim=1)
-        r2 = torch.clamp(z_norm.unsqueeze(1) + z_norm.unsqueeze(0) - 2.0 * (Z @ Z.T), min=0.0)
+        r2 = xp.clamp(z_norm.unsqueeze(1) + z_norm.unsqueeze(0) - 2.0 * (Z @ Z.T), min=0.0)
         r2.fill_diagonal_(0.0)
-        r = torch.sqrt(r2 + 1e-12)
+        r = xp.sqrt(r2 + 1e-12)
         step = 1 if M0 <= 512 else max(1, M0 // 256)
         if Z.is_cuda:
             R0 = r0_override.clamp_min(1e-4) if r0_override is not None else pair_scale_tensor(r[::step, ::step], W_base[::step, ::step], floor=1e-6).clamp_min(1e-4)
@@ -112,7 +112,7 @@ def _macro_cauchy_grad(
         inv_R02 = 1.0 / (R0 * R0)
         r_hat2 = r2 * inv_R02
         d_hat2 = d_hat * d_hat
-        W_sum = torch.clamp(W_base.sum(), min=1e-12)
+        W_sum = xp.clamp(W_base.sum(), min=1e-12)
         coeff = (r_hat2 - d_hat2) / ((r_hat2 + 0.25) * (1.0 + r_hat2) * (1.0 + d_hat2))
         coeff = W_base * coeff * (4.0 * inv_R02 / W_sum)
         row_s = coeff.sum(dim=1, keepdim=True)
@@ -121,10 +121,10 @@ def _macro_cauchy_grad(
 
 
 def _intrinsic_dim_w2d(
-    knn_dists: torch.Tensor, valid: torch.Tensor | None = None, n_components: int = 2, block: int = 1 << 20
+    knn_dists: xp.Tensor, valid: xp.Tensor | None = None, n_components: int = 2, block: int = 1 << 20
 ) -> tuple[float, float]:
     """Levina-Bickel intrinsic dimension and smooth isometry weight w_iso = min(1, (d / d_hat)^d), over blocks of rows."""
-    with torch.no_grad():
+    with xp.no_grad():
         N, k = knn_dists.shape
         if k < 3:
             return float(n_components), 1.0
@@ -136,13 +136,13 @@ def _intrinsic_dim_w2d(
                 dup_cut = 2e-3 * rk.unsqueeze(1)
                 d_pos = dists[:, :-1]
                 v_pos = d_pos > dup_cut
-                log_ratios = torch.where(v_pos, torch.log(rk.unsqueeze(1) / d_pos.clamp_min(1e-12)), torch.zeros_like(d_pos))
+                log_ratios = xp.where(v_pos, xp.log(rk.unsqueeze(1) / d_pos.clamp_min(1e-12)), xp.zeros_like(d_pos))
             else:
                 v = valid[a:a + block]
-                rk = torch.where(v, dists, torch.zeros_like(dists)).max(dim=1).values.clamp_min(1e-12)
+                rk = xp.where(v, dists, xp.zeros_like(dists)).max(dim=1).values.clamp_min(1e-12)
                 dup_cut = 2e-3 * rk.unsqueeze(1)
                 v_pos = v & (dists > dup_cut) & (dists < rk.unsqueeze(1) * (1.0 - 1e-6))
-                log_ratios = torch.where(v_pos, torch.log(rk.unsqueeze(1) / dists.clamp_min(1e-12)), torch.zeros_like(dists))
+                log_ratios = xp.where(v_pos, xp.log(rk.unsqueeze(1) / dists.clamp_min(1e-12)), xp.zeros_like(dists))
             cnt = v_pos.sum(dim=1).clamp_min(1).float()
             good = (v_pos.sum(dim=1) > 0) & (rk > 1e-12)
             inv_d = log_ratios.sum(dim=1) / cnt
@@ -265,25 +265,25 @@ def free_memory(
 
 def _run_optimization(
     *,
-    Y: torch.Tensor,
+    Y: xp.Tensor,
     N: int,
     out_dim: int,
-    dev: torch.device,
-    edge_src: torch.Tensor,
-    edge_dst: torch.Tensor,
-    edge_w: torch.Tensor,
-    lm_idx: torch.Tensor,
-    B_vals: torch.Tensor,
-    lm_mass: torch.Tensor,
-    lm_pts: torch.Tensor | None,
-    B_tgt: torch.Tensor | None,
+    dev: xp.device,
+    edge_src: xp.Tensor,
+    edge_dst: xp.Tensor,
+    edge_w: xp.Tensor,
+    lm_idx: xp.Tensor,
+    B_vals: xp.Tensor,
+    lm_mass: xp.Tensor,
+    lm_pts: xp.Tensor | None,
+    B_tgt: xp.Tensor | None,
     has_patch: bool,
-    W_p: torch.Tensor | None,
-    Bp_mat: torch.Tensor | None,
-    inv_m_norm: torch.Tensor | None,
+    W_p: xp.Tensor | None,
+    Bp_mat: xp.Tensor | None,
+    inv_m_norm: xp.Tensor | None,
     comp: float,
-    target_comp: torch.Tensor | None,
-    W_comp: torch.Tensor | None,
+    target_comp: xp.Tensor | None,
+    W_comp: xp.Tensor | None,
     n_total: int,
     n_early: int,
     ramp_steps: float,
@@ -294,10 +294,10 @@ def _run_optimization(
     seed: int,
     warm_start: bool = False,
     self_stop_tol: float = 5e-4,
-    mass_pt: torch.Tensor | None = None,
-    B_mask: torch.Tensor | None = None,
+    mass_pt: xp.Tensor | None = None,
+    B_mask: xp.Tensor | None = None,
     pop_state: dict | None = None,
-) -> torch.Tensor:
+) -> xp.Tensor:
     """Unified Phase-A/B particle-mesh Student-t KL + landmark/patch correlation optimizer.
 
     Shared identically by MERIDIAN._fit_reference() (cold start with Phase A) and
@@ -344,22 +344,22 @@ def _run_optimization(
     if mass_pt is None:
         inv_lm_cnt = inv_lm_mass
     else:
-        _lm_cnt = torch.zeros_like(lm_mass, dtype=torch.float64)
+        _lm_cnt = xp.zeros_like(lm_mass, dtype=xp.float64)
         _lm_cnt.index_add_(0, lm_idx.long().reshape(-1), B_vals.reshape(-1).double())
         inv_lm_cnt = (1.0 / _lm_cnt.clamp_min(1e-8)).float().contiguous()
-    v_live_buf = torch.empty((int(lm_mass.shape[0]),), device=dev, dtype=Y.dtype) if (is_cuda and pop_state is not None) else None
-    mom_live_buf = torch.empty((int(lm_mass.shape[0]), out_dim + 2), device=dev, dtype=torch.float64) if (is_cuda and pop_state is not None and out_dim <= 3 and int(lm_mass.shape[0]) <= 512) else None
+    v_live_buf = xp.empty((int(lm_mass.shape[0]),), device=dev, dtype=Y.dtype) if (is_cuda and pop_state is not None) else None
+    mom_live_buf = xp.empty((int(lm_mass.shape[0]), out_dim + 2), device=dev, dtype=xp.float64) if (is_cuda and pop_state is not None and out_dim <= 3 and int(lm_mass.shape[0]) <= 512) else None
     _pop_sum_offs = []
     _pop_sum_tot = 0
     if pop_state is not None:
         for _lv in pop_state['levels']:
             _pop_sum_offs.append(_pop_sum_tot)
             _pop_sum_tot += 3 * max(1, int(_lv['n_comp']))
-    pop_sums = torch.zeros((max(3, _pop_sum_tot),), device=dev, dtype=torch.float64) if (is_cuda and pop_state is not None) else None
+    pop_sums = xp.zeros((max(3, _pop_sum_tot),), device=dev, dtype=xp.float64) if (is_cuda and pop_state is not None) else None
     _pop_sum_views = [pop_sums[_pop_sum_offs[i]:_pop_sum_offs[i] + 3 * max(1, int(lv['n_comp']))] for i, lv in enumerate(pop_state['levels'])] if (pop_sums is not None and pop_state is not None) else []
-    g_pool_buf = torch.empty_like(Y) if (is_cuda and pop_state is not None and any(lv['cp'] is None for lv in pop_state['levels'][1:])) else None
-    z_live_buf = torch.empty((int(lm_mass.shape[0]), out_dim), device=dev, dtype=Y.dtype) if is_cuda else None
-    g_patch_buf = torch.empty((int(lm_mass.shape[0]), out_dim), device=dev, dtype=Y.dtype) if is_cuda else None
+    g_pool_buf = xp.empty_like(Y) if (is_cuda and pop_state is not None and any(lv['cp'] is None for lv in pop_state['levels'][1:])) else None
+    z_live_buf = xp.empty((int(lm_mass.shape[0]), out_dim), device=dev, dtype=Y.dtype) if is_cuda else None
+    g_patch_buf = xp.empty((int(lm_mass.shape[0]), out_dim), device=dev, dtype=Y.dtype) if is_cuda else None
     B_vals_w = (B_vals * mass_pt.unsqueeze(1)).contiguous() if mass_pt is not None else B_vals
     w_frac = (mass_pt / mass_pt.sum().clamp_min(1e-12)).unsqueeze(1) if mass_pt is not None else None
     inv_mass_col = (1.0 / mass_pt.clamp_min(1e-6)).unsqueeze(1) if mass_pt is not None else None
@@ -381,19 +381,19 @@ def _run_optimization(
         pop_grad_cuda = _pop_grad_cuda
         if out_dim in (2, 3) and edge_src.numel() > 0:
             cuda_att = CudaAttraction(N, edge_src, edge_dst, edge_w)
-            grad_att_buf = torch.empty_like(Y)
+            grad_att_buf = xp.empty_like(Y)
         if use_global and out_dim in (2, 3):
-            g_pt_buf = torch.empty_like(Y)
-            sums3 = torch.empty(3, device=dev, dtype=torch.float64)
+            g_pt_buf = xp.empty_like(Y)
+            sums3 = xp.empty(3, device=dev, dtype=xp.float64)
             if lm_pts is not None:
-                y_lm_buf = torch.empty((int(lm_pts.shape[0]), out_dim), device=dev, dtype=Y.dtype)
+                y_lm_buf = xp.empty((int(lm_pts.shape[0]), out_dim), device=dev, dtype=Y.dtype)
             B_tgt_T = B_tgt.T.contiguous() if (out_dim == 2 and B_tgt is not None and B_mask is None) else None
-            p_sums3 = torch.empty(3, device=dev, dtype=torch.float64) if (out_dim == 2 and has_patch) else None
-            gz_buf = torch.empty((int(W_p.shape[0]), 2), device=dev, dtype=Y.dtype) if (out_dim == 2 and has_patch and W_p is not None) else None
+            p_sums3 = xp.empty(3, device=dev, dtype=xp.float64) if (out_dim == 2 and has_patch) else None
+            gz_buf = xp.empty((int(W_p.shape[0]), 2), device=dev, dtype=Y.dtype) if (out_dim == 2 and has_patch and W_p is not None) else None
 
 
-    vel = torch.zeros_like(Y)
-    gains = torch.ones_like(Y)
+    vel = xp.zeros_like(Y)
+    gains = xp.ones_like(Y)
     lr = max(float(N) / 12.0, 1.0)
     w_glob_eff = 4.8 * gamma_macro
     w_patch_eff = 1.5 * gamma_macro
@@ -412,13 +412,17 @@ def _run_optimization(
         and B_mask is None
         and (comp == 0.0)
         and (bary_reduce_cuda is not None)
-        and (pop_state is None or (bary_var_cuda is not None and pop_grad_cuda is not None and Y.dtype == torch.float32 and lm_idx.dtype == torch.int64))
-        and (not torch.cuda.is_current_stream_capturing())
+        and (pop_state is None or (bary_var_cuda is not None and pop_grad_cuda is not None and Y.dtype == xp.float32 and lm_idx.dtype == xp.int64))
+        and ((cuda_att is not None or not edge_src.numel()) if xp.native() else not xp.cuda.is_current_stream_capturing())
     )
-    cuda_graph: torch.cuda.CUDAGraph | None = None
-    cuda_graph_ref: torch.cuda.CUDAGraph | None = None
+    cuda_graph: xp.cuda.CUDAGraph | None = None
+    cuda_graph_ref: xp.cuda.CUDAGraph | None = None
     graph_failed = False
     graph_ref_failed = False
+    refresh_only = None
+    if can_graph and xp.native():
+        from ._native.graph import Refresh
+        refresh_only = Refresh()
 
     def _run_steady_phase_b_step(refresh_box: bool = False):
         if out_dim == 2:
@@ -434,12 +438,12 @@ def _run_optimization(
                 mass_pt=mass_pt, core=core, box_cache=box_cache, refresh_box=False,
                 exact_small=True,
             )
-        use_p3m = out_dim == 3 and not core and (isinstance(mh3, torch.Tensor) or mh3 > 0.0)
+        use_p3m = out_dim == 3 and not core and (isinstance(mh3, xp.Tensor) or mh3 > 0.0)
         if cuda_att is not None:
             if use_p3m:
-                z_den = zp3.clamp_min(1e-6) if isinstance(zp3, torch.Tensor) else torch.tensor(max(float(zp3), 1e-6), device=dev, dtype=torch.float32)
+                z_den = zp3.clamp_min(1e-6) if isinstance(zp3, xp.Tensor) else xp.tensor(max(float(zp3), 1e-6), device=dev, dtype=xp.float32)
                 rsc_vec = (-4.0 / z_den).reshape(1).contiguous()
-                h3_vec = mh3.reshape(1).contiguous() if isinstance(mh3, torch.Tensor) else torch.tensor([float(mh3)], device=dev, dtype=torch.float32)
+                h3_vec = mh3.reshape(1).contiguous() if isinstance(mh3, xp.Tensor) else xp.tensor([float(mh3)], device=dev, dtype=xp.float32)
                 cuda_att.with_cauchy_p3m_3d(Y, 4.0, 0.010, rsc_vec, h3_vec, grad_att_buf, gr)
             else:
                 cuda_att(Y, 4.0, grad_att_buf, c_tail=0.010)
@@ -479,7 +483,7 @@ def _run_optimization(
                             g_pt_buf.add_(dst_b)
                 gp = g_pt_buf
             else:
-                y_lm = torch.index_select(Y, 0, lm_pts, out=y_lm_buf)
+                y_lm = xp.index_select(Y, 0, lm_pts, out=y_lm_buf)
                 if B_tgt_T is not None:
                     ok_lmc = lmc_grad_bal_cuda(Y, y_lm, B_tgt_T, sums3, g_pt_buf, w_row=mass_pt, b_col=True)
                 else:
@@ -505,16 +509,16 @@ def _run_optimization(
                         zdot = mm_bt(zl, zl)
                     else:
                         zdot = zl @ zl.T
-                    rz_d = torch.sqrt((zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * zdot).clamp_min_(0.0) + 1e-6)
-                    az = torch.sqrt(rz_d + 1e-2)
+                    rz_d = xp.sqrt((zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * zdot).clamp_min_(0.0) + 1e-6)
+                    az = xp.sqrt(rz_d + 1e-2)
                     if zl.is_cuda:
                         az_c = az - (W_p * az).sum()
-                        sz = torch.sqrt((W_p * az_c.square()).sum() + 1e-12)
+                        sz = xp.sqrt((W_p * az_c.square()).sum() + 1e-12)
                         rc = (W_p * az_c * Bp_mat).sum() / sz
                     else:
                         from ._cpu import det_sum
                         az_c = az - det_sum(W_p * az)
-                        sz = torch.sqrt(det_sum(W_p * az_c.square()) + 1e-12)
+                        sz = xp.sqrt(det_sum(W_p * az_c.square()) + 1e-12)
                         rc = det_sum(W_p * az_c * Bp_mat) / sz
                     wz = (-W_p * (Bp_mat - rc * (az_c / sz))) / (az * (rz_d + 1e-2))
                     wzl = mm_bt(wz, zl.T.contiguous()) if zl.device.type == "cpu" else (wz @ zl)
@@ -527,11 +531,14 @@ def _run_optimization(
             Y.sub_(Y.mean(dim=0, keepdim=True))
 
     has_exact_cuda = False
-    if is_cuda and out_dim == 2 and (not core) and Y.dtype == torch.float32:
+    if is_cuda and out_dim == 2 and (not core) and Y.dtype == xp.float32:
         from ._opt_cuda import _get_driver
         has_exact_cuda = _get_driver() is not None
     Y = Y.contiguous()
     for epoch in range(1, n_total + 1):
+        if refresh_only is not None and epoch > refresh_until:
+            refresh_only.clear()
+            refresh_only = None
         if not warm_start and epoch == n_early + 1:
             vel.zero_()
             gains.fill_(1.0)
@@ -544,8 +551,13 @@ def _run_optimization(
         if can_graph and epoch > steady_after and refresh and out_dim == 2 and (not graph_ref_failed) and ("origin" in box_cache) and ("_ker_fft" in box_cache):
             ran_ref = False
             if cuda_graph_ref is not None:
-                with torch.cuda.device(dev):
+                with xp.cuda.device(dev):
                     cuda_graph_ref.replay()
+                ran_ref = True
+            elif xp.native():
+                from ._native.graph import steady
+                cuda_graph_ref = steady(_run_steady_phase_b_step, refresh_box=True)
+                graph_ref_failed = cuda_graph_ref is None
                 ran_ref = True
             else:
                 s_cap = None
@@ -553,15 +565,15 @@ def _run_optimization(
                     from ._opt_cuda import _get_driver
                     if _get_driver() is None or (cuda_att is None and edge_src.numel() > 0):
                         raise RuntimeError("CUDA graph unavailable")
-                    with torch.cuda.device(dev):
+                    with xp.cuda.device(dev):
                         g_pool, s_cap = _get_cuda_graph_ctx(dev)
-                        s_cap.wait_stream(torch.cuda.current_stream(dev))
-                        with torch.cuda.stream(s_cap):
+                        s_cap.wait_stream(xp.cuda.current_stream(dev))
+                        with xp.cuda.stream(s_cap):
                             _run_steady_phase_b_step(refresh_box=True)
-                        torch.cuda.current_stream(dev).wait_stream(s_cap)
+                        xp.cuda.current_stream(dev).wait_stream(s_cap)
                         ran_ref = True
-                        g_cap = torch.cuda.CUDAGraph()
-                        with torch.cuda.stream(s_cap):
+                        g_cap = xp.cuda.CUDAGraph()
+                        with xp.cuda.stream(s_cap):
                             g_cap.capture_begin(pool=g_pool)
                             try:
                                 _run_steady_phase_b_step(refresh_box=True)
@@ -570,17 +582,17 @@ def _run_optimization(
                         cuda_graph_ref = g_cap
                 except RuntimeError:
                     if s_cap is not None:
-                        torch.cuda.current_stream(dev).wait_stream(s_cap)
+                        xp.cuda.current_stream(dev).wait_stream(s_cap)
                     graph_ref_failed = True
                     cuda_graph_ref = None
             if ran_ref:
                 if self_stop_tol > 0.0 and epoch >= stop_after and (epoch % 10) == 0:
                     if w_frac is not None:
-                        v_rms = float(torch.sqrt((w_frac.squeeze(1) * (vel * vel).sum(dim=1)).sum()).item())
-                        y_rms = max(float(torch.sqrt((w_frac.squeeze(1) * (Y * Y).sum(dim=1)).sum()).item()), 1e-6)
+                        v_rms = float(xp.sqrt((w_frac.squeeze(1) * (vel * vel).sum(dim=1)).sum()).item())
+                        y_rms = max(float(xp.sqrt((w_frac.squeeze(1) * (Y * Y).sum(dim=1)).sum()).item()), 1e-6)
                     else:
-                        v_rms = float(torch.sqrt((vel * vel).sum(dim=1).mean()).item())
-                        y_rms = max(float(torch.sqrt((Y * Y).sum(dim=1).mean()).item()), 1e-6)
+                        v_rms = float(xp.sqrt((vel * vel).sum(dim=1).mean()).item())
+                        y_rms = max(float(xp.sqrt((Y * Y).sum(dim=1).mean()).item()), 1e-6)
                     if (v_rms / y_rms) < self_stop_tol:
                         settled += 1
                         if settled >= 3:
@@ -591,8 +603,13 @@ def _run_optimization(
         if can_graph and (not graph_failed) and (not refresh) and epoch > steady_after:
             ran_step = False
             if cuda_graph is not None:
-                with torch.cuda.device(dev):
+                with xp.cuda.device(dev):
                     cuda_graph.replay()
+                ran_step = True
+            elif xp.native():
+                from ._native.graph import steady
+                cuda_graph = steady(_run_steady_phase_b_step, refresh_box=False)
+                graph_failed = cuda_graph is None
                 ran_step = True
             else:
                 s_cap = None
@@ -601,15 +618,15 @@ def _run_optimization(
                     from ._opt_cuda import _get_driver
                     if _get_driver() is None or (cuda_att is None and edge_src.numel() > 0):
                         raise RuntimeError("CUDA graph unavailable")
-                    with torch.cuda.device(dev):
+                    with xp.cuda.device(dev):
                         g_pool, s_cap = _get_cuda_graph_ctx(dev)
-                        s_cap.wait_stream(torch.cuda.current_stream(dev))
-                        with torch.cuda.stream(s_cap):
+                        s_cap.wait_stream(xp.cuda.current_stream(dev))
+                        with xp.cuda.stream(s_cap):
                             _run_steady_phase_b_step()
-                        torch.cuda.current_stream(dev).wait_stream(s_cap)
+                        xp.cuda.current_stream(dev).wait_stream(s_cap)
                         ran_step = True
-                        g_cap = torch.cuda.CUDAGraph()
-                        with torch.cuda.stream(s_cap):
+                        g_cap = xp.cuda.CUDAGraph()
+                        with xp.cuda.stream(s_cap):
                             g_cap.capture_begin(pool=g_pool)
                             try:
                                 _run_steady_phase_b_step()
@@ -618,17 +635,17 @@ def _run_optimization(
                         cuda_graph = g_cap
                 except RuntimeError:
                     if s_cap is not None:
-                        torch.cuda.current_stream(dev).wait_stream(s_cap)
+                        xp.cuda.current_stream(dev).wait_stream(s_cap)
                     graph_failed = True
                     cuda_graph = None
             if ran_step:
                 if self_stop_tol > 0.0 and epoch >= stop_after and (epoch % 10) == 0:
                     if w_frac is not None:
-                        v_rms = float(torch.sqrt((w_frac.squeeze(1) * (vel * vel).sum(dim=1)).sum()).item())
-                        y_rms = max(float(torch.sqrt((w_frac.squeeze(1) * (Y * Y).sum(dim=1)).sum()).item()), 1e-6)
+                        v_rms = float(xp.sqrt((w_frac.squeeze(1) * (vel * vel).sum(dim=1)).sum()).item())
+                        y_rms = max(float(xp.sqrt((w_frac.squeeze(1) * (Y * Y).sum(dim=1)).sum()).item()), 1e-6)
                     else:
-                        v_rms = float(torch.sqrt((vel * vel).sum(dim=1).mean()).item())
-                        y_rms = max(float(torch.sqrt((Y * Y).sum(dim=1).mean()).item()), 1e-6)
+                        v_rms = float(xp.sqrt((vel * vel).sum(dim=1).mean()).item())
+                        y_rms = max(float(xp.sqrt((Y * Y).sum(dim=1).mean()).item()), 1e-6)
                     if (v_rms / y_rms) < self_stop_tol:
                         settled += 1
                         if settled >= 3:
@@ -642,11 +659,14 @@ def _run_optimization(
         z_part3 = 1.0
         if out_dim == 2:
             G_cur = G_main_2d if phase_b else min(128, G_main_2d)
-            grad_rep, _ = fft_cauchy_repulsion_2d(
-                Y, grid_size=G_cur, beta_rep=1.0,
-                mass_pt=mass_pt, core=core, box_cache=box_cache, refresh_box=refresh,
-                exact_small=True,
-            )
+            if refresh_only is not None and refresh and not use_exact_2d:
+                grad_rep = refresh_only(fft_cauchy_repulsion_2d, Y, G_cur, box_cache, mass_pt, core)
+            else:
+                grad_rep, _ = fft_cauchy_repulsion_2d(
+                    Y, grid_size=G_cur, beta_rep=1.0,
+                    mass_pt=mass_pt, core=core, box_cache=box_cache, refresh_box=refresh,
+                    exact_small=True,
+                )
         elif out_dim == 3:
             G_cur3 = grid_3d if phase_b else min(32, grid_3d)
             grad_rep, z_part3, mesh_h3, _ = _fft_cauchy_repulsion_3d_impl(
@@ -664,10 +684,10 @@ def _run_optimization(
             phase_b
             and out_dim == 3
             and not core
-            and (isinstance(mesh_h3, torch.Tensor) or mesh_h3 > 0.0)
+            and (isinstance(mesh_h3, xp.Tensor) or mesh_h3 > 0.0)
         )
         if edge_src.numel() == 0:
-            grad_att = torch.zeros_like(Y)
+            grad_att = xp.zeros_like(Y)
         elif attraction is not None:
             if use_p3m_3d:
                 p3m_scale = -4.0 / max(float(z_part3), 1e-6)
@@ -680,9 +700,9 @@ def _run_optimization(
         elif cuda_att is not None:
             Y_c = Y.contiguous()
             if use_p3m_3d:
-                z_den = z_part3.clamp_min(1e-6) if isinstance(z_part3, torch.Tensor) else torch.tensor(max(float(z_part3), 1e-6), device=dev, dtype=torch.float32)
+                z_den = z_part3.clamp_min(1e-6) if isinstance(z_part3, xp.Tensor) else xp.tensor(max(float(z_part3), 1e-6), device=dev, dtype=xp.float32)
                 rsc_vec = (-4.0 / z_den).reshape(1).contiguous()
-                h3_vec = mesh_h3.reshape(1).contiguous() if isinstance(mesh_h3, torch.Tensor) else torch.tensor([float(mesh_h3)], device=dev, dtype=torch.float32)
+                h3_vec = mesh_h3.reshape(1).contiguous() if isinstance(mesh_h3, xp.Tensor) else xp.tensor([float(mesh_h3)], device=dev, dtype=xp.float32)
                 ok_att = cuda_att.with_cauchy_p3m_3d(Y_c, att_scale, c_tail, rsc_vec, h3_vec, grad_att_buf, grad_rep)
             else:
                 ok_att = cuda_att(Y_c, att_scale, grad_att_buf, c_tail=c_tail)
@@ -692,21 +712,21 @@ def _run_optimization(
                 diff_e = Y[edge_src] - Y[edge_dst]
                 r2_e = (diff_e * diff_e).sum(dim=1, keepdim=True)
                 inv_e = 1.0 / (1.0 + r2_e)
-                f_e = (att_scale * edge_w.unsqueeze(1) * (inv_e + c_tail * torch.sqrt(inv_e))) * diff_e
-                grad_att = torch.zeros_like(Y).index_add_(0, edge_src, f_e)
+                f_e = (att_scale * edge_w.unsqueeze(1) * (inv_e + c_tail * xp.sqrt(inv_e))) * diff_e
+                grad_att = xp.zeros_like(Y).index_add_(0, edge_src, f_e)
                 if use_p3m_3d:
                     invh_e = 1.0 / (1.0 + mesh_h3 * mesh_h3 + r2_e)
-                    z_den = z_part3.clamp_min(1e-6) if isinstance(z_part3, torch.Tensor) else max(float(z_part3), 1e-6)
+                    z_den = z_part3.clamp_min(1e-6) if isinstance(z_part3, xp.Tensor) else max(float(z_part3), 1e-6)
                     grad_rep.index_add_(0, edge_src, ((-4.0 / z_den) * (inv_e * inv_e - invh_e * invh_e)) * diff_e)
         else:
             diff_e = Y[edge_src] - Y[edge_dst]
             r2_e = (diff_e * diff_e).sum(dim=1, keepdim=True)
             inv_e = 1.0 / (1.0 + r2_e)
-            f_e = (att_scale * edge_w.unsqueeze(1) * (inv_e + c_tail * torch.sqrt(inv_e))) * diff_e
-            grad_att = torch.zeros_like(Y).index_add_(0, edge_src, f_e)
+            f_e = (att_scale * edge_w.unsqueeze(1) * (inv_e + c_tail * xp.sqrt(inv_e))) * diff_e
+            grad_att = xp.zeros_like(Y).index_add_(0, edge_src, f_e)
             if use_p3m_3d:
                 invh_e = 1.0 / (1.0 + mesh_h3 * mesh_h3 + r2_e)
-                z_den = z_part3.clamp_min(1e-6) if isinstance(z_part3, torch.Tensor) else max(float(z_part3), 1e-6)
+                z_den = z_part3.clamp_min(1e-6) if isinstance(z_part3, xp.Tensor) else max(float(z_part3), 1e-6)
                 grad_rep.index_add_(0, edge_src, ((-4.0 / z_den) * (inv_e * inv_e - invh_e * invh_e)) * diff_e)
 
         grad = grad_att + grad_rep
@@ -723,7 +743,7 @@ def _run_optimization(
             if pop_state is not None:
                 Yc_p = Y.contiguous()
                 g_pt = None
-                if is_cuda and g_pt_buf is not None and bary_reduce_cuda is not None and bary_var_cuda is not None and pop_grad_cuda is not None and out_dim in (2, 3) and Yc_p.dtype == torch.float32 and lm_idx.dtype == torch.int64:
+                if is_cuda and g_pt_buf is not None and bary_reduce_cuda is not None and bary_var_cuda is not None and pop_grad_cuda is not None and out_dim in (2, 3) and Yc_p.dtype == xp.float32 and lm_idx.dtype == xp.int64:
                     if mom_live_buf is not None and bary_moments_cuda is not None and bary_moments_cuda(Yc_p, lm_idx, B_vals, inv_lm_cnt, mom_live_buf, z_live_buf, v_live_buf, t_var=pop_state['t_var'], b2=0.0):
                         zl_p = z_live_buf; ok_mom = True
                     else:
@@ -754,7 +774,7 @@ def _run_optimization(
                             g_pt = g_pt_buf
                 if g_pt is None:
                     zl_t, vl_t = _pop_moments_torch(Yc_p, lm_idx, B_vals, inv_lm_cnt, t_var=pop_state['t_var'], b2=0.0)
-                    g_acc = torch.zeros_like(Yc_p)
+                    g_acc = xp.zeros_like(Yc_p)
                     use_cpu_k = (dev.type == "cpu" and lmc_pop_grad_cpu is not None and (not pop_state['col_major']))
                     for lv in pop_state['levels']:
                         if lv['cp'] is not None and lv['n_comp'] <= 0:
@@ -771,14 +791,14 @@ def _run_optimization(
                 # Exact masked landmark correlation for disconnected precomputed graphs:
                 # unreachable pairs are strictly excluded from mu_a, sig_a, r_c, and g_pt.
                 diff_l = Y.unsqueeze(1) - Y_lm.unsqueeze(0)
-                R_l = torch.sqrt((diff_l * diff_l).sum(dim=-1) + 1e-6)
-                A_l = torch.sqrt(R_l + 1e-2)
-                mf = B_mask.to(torch.float32)
+                R_l = xp.sqrt((diff_l * diff_l).sum(dim=-1) + 1e-6)
+                A_l = xp.sqrt(R_l + 1e-2)
+                mf = B_mask.to(xp.float32)
                 _ms = (lambda t: t.sum()) if is_cuda else __import__("meridian._cpu", fromlist=["det_sum"]).det_sum
                 cnt_m = _ms(mf).clamp_min(1.0)
                 mu_a = _ms(A_l * mf) / cnt_m
                 A_c = (A_l - mu_a) * mf
-                sig_a = torch.sqrt(_ms(A_c * A_c) / cnt_m + 1e-12)
+                sig_a = xp.sqrt(_ms(A_c * A_c) / cnt_m + 1e-12)
                 r_c = (_ms(A_c * B_tgt) / cnt_m) / sig_a
                 w_l = (-(B_tgt - r_c * (A_c / sig_a)) * mf / cnt_m) / (2.0 * A_l * (R_l + 1e-2))
                 g_pt = (w_l.unsqueeze(-1) * diff_l).sum(dim=1)
@@ -788,17 +808,17 @@ def _run_optimization(
                 g_pt = lmc_grad_bal_cpu(Y.contiguous(), Y_lm, B_tgt, w_row=mass_pt)
             else:
                 diff_l = Y.unsqueeze(1) - Y_lm.unsqueeze(0)
-                R_l = torch.sqrt((diff_l * diff_l).sum(dim=-1) + 1e-6)
-                A_l = torch.sqrt(R_l + 1e-2)
+                R_l = xp.sqrt((diff_l * diff_l).sum(dim=-1) + 1e-6)
+                A_l = xp.sqrt(R_l + 1e-2)
                 if w_frac is not None:
                     wf2 = w_frac / float(L)
                     mu_a = (wf2 * A_l).sum()
                     A_c = A_l - mu_a
-                    sig_a = torch.sqrt((wf2 * (A_c * A_c)).sum() + 1e-12)
+                    sig_a = xp.sqrt((wf2 * (A_c * A_c)).sum() + 1e-12)
                     r_c = (wf2 * A_c * B_tgt).sum() / sig_a
                 else:
                     A_c = A_l - A_l.mean()
-                    sig_a = torch.sqrt((A_c * A_c).mean() + 1e-12)
+                    sig_a = xp.sqrt((A_c * A_c).mean() + 1e-12)
                     r_c = (A_c * B_tgt).mean() / sig_a
                 # Under Wasserstein-2 preconditioning (dividing by mass_pt), row weight cancels.
                 w_l = (-(B_tgt - r_c * (A_c / sig_a)) / float(N * L)) / (2.0 * A_l * (R_l + 1e-2))
@@ -842,16 +862,16 @@ def _run_optimization(
                         zldot = mm_bt(Z_live, Z_live)
                     else:
                         zldot = Z_live @ Z_live.T
-                    Rz = torch.sqrt((zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * zldot).clamp_min_(0.0) + 1e-6)
-                    Az = torch.sqrt(Rz + 1e-2)
+                    Rz = xp.sqrt((zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * zldot).clamp_min_(0.0) + 1e-6)
+                    Az = xp.sqrt(Rz + 1e-2)
                     if Z_live.is_cuda:
                         Az_c = Az - (W_p * Az).sum()
-                        sig_z = torch.sqrt((W_p * Az_c.square()).sum() + 1e-12)
+                        sig_z = xp.sqrt((W_p * Az_c.square()).sum() + 1e-12)
                         rz = (W_p * Az_c * Bp_mat).sum() / sig_z
                     else:
                         from ._cpu import det_sum
                         Az_c = Az - det_sum(W_p * Az)
-                        sig_z = torch.sqrt(det_sum(W_p * Az_c.square()) + 1e-12)
+                        sig_z = xp.sqrt(det_sum(W_p * Az_c.square()) + 1e-12)
                         rz = det_sum(W_p * Az_c * Bp_mat) / sig_z
                     wz = (-W_p * (Bp_mat - rz * (Az_c / sig_z))) / (Az * (Rz + 1e-2))
                     wzl_l = mm_bt(wz, Z_live.T.contiguous()) if Z_live.device.type == "cpu" else (wz @ Z_live)
@@ -880,14 +900,14 @@ def _run_optimization(
             Y = Y.contiguous()
             if not jacobs_step_cuda(Y, vel, gains, grad.contiguous(), lr_cur, mom):
                 same = (grad * vel) < 0.0
-                gains = torch.where(same, gains + 0.2, gains * 0.8).clamp_min(0.01)
+                gains = xp.where(same, gains + 0.2, gains * 0.8).clamp_min(0.01)
                 vel = mom * vel - lr_cur * (gains * grad)
                 Y = Y + vel
         elif dev.type == "cpu":
             jacobs_step_cpu(Y, vel, gains, grad, lr_cur, mom)
         else:
             same = (grad * vel) < 0.0
-            gains = torch.where(same, gains + 0.2, gains * 0.8).clamp_min(0.01)
+            gains = xp.where(same, gains + 0.2, gains * 0.8).clamp_min(0.01)
             vel = mom * vel - lr_cur * (gains * grad)
             Y = Y + vel
         if w_frac is not None:
@@ -898,11 +918,11 @@ def _run_optimization(
         # (e) Dimensionless self-stopping convergence test (checked every 10 epochs -> zero per-epoch sync)
         if self_stop_tol > 0.0 and epoch >= stop_after and (epoch % 10) == 0:
             if w_frac is not None:
-                v_rms = float(torch.sqrt((w_frac.squeeze(1) * (vel * vel).sum(dim=1)).sum()).item())
-                y_rms = max(float(torch.sqrt((w_frac.squeeze(1) * (Y * Y).sum(dim=1)).sum()).item()), 1e-6)
+                v_rms = float(xp.sqrt((w_frac.squeeze(1) * (vel * vel).sum(dim=1)).sum()).item())
+                y_rms = max(float(xp.sqrt((w_frac.squeeze(1) * (Y * Y).sum(dim=1)).sum()).item()), 1e-6)
             else:
-                v_rms = float(torch.sqrt((vel * vel).sum(dim=1).mean()).item())
-                y_rms = max(float(torch.sqrt((Y * Y).sum(dim=1).mean()).item()), 1e-6)
+                v_rms = float(xp.sqrt((vel * vel).sum(dim=1).mean()).item())
+                y_rms = max(float(xp.sqrt((Y * Y).sum(dim=1).mean()).item()), 1e-6)
             if (v_rms / y_rms) < self_stop_tol:
                 settled += 1
                 if settled >= 3:
@@ -911,11 +931,11 @@ def _run_optimization(
                 settled = 0
 
     if cuda_graph is not None:
-        with torch.cuda.device(dev):
+        with xp.cuda.device(dev):
             cuda_graph.reset()
         cuda_graph = None
     if cuda_graph_ref is not None:
-        with torch.cuda.device(dev):
+        with xp.cuda.device(dev):
             cuda_graph_ref.reset()
         cuda_graph_ref = None
     return Y
@@ -977,7 +997,8 @@ class MERIDIAN:
         self.device_str = device
 
     @property
-    def _shift_ref(self) -> torch.Tensor:
+    @xp.entry
+    def _shift_ref(self) -> xp.Tensor:
         """Lazily computed open-space offsets (only materialized on demand or for edgeless precomputed rows)."""
         val = self.__dict__.get("_shift_ref_cache")
         if val is None:
@@ -990,19 +1011,20 @@ class MERIDIAN:
             elif hasattr(self, "_macro_centroids") and self._macro_centroids is not None and hasattr(self, "_X_ref") and self._X_ref is not None:
                 X = self._X_ref.to(dev)
                 mc = self._macro_centroids.to(dev)
-                patch = torch.cat([torch.cdist(X[i:i + 8192], mc).argmin(1) for i in range(0, len(X), 8192)])
+                patch = xp.cat([xp.cdist(X[i:i + 8192], mc).argmin(1) for i in range(0, len(X), 8192)])
                 n_patch = len(mc)
             else:
-                patch = torch.zeros(len(Y_ref), device=dev, dtype=torch.long)
+                patch = xp.zeros(len(Y_ref), device=dev, dtype=xp.long)
                 n_patch = 1
             val = fit_open_space(Y_ref, patch, n_patch).detach().cpu()
             self.__dict__["_shift_ref_cache"] = val
         return val
 
     @_shift_ref.setter
-    def _shift_ref(self, value: torch.Tensor | None) -> None:
+    def _shift_ref(self, value: xp.Tensor | None) -> None:
         self.__dict__["_shift_ref_cache"] = value
 
+    @xp.entry
     def fit(self, X) -> "MERIDIAN":
         from scipy import sparse
 
@@ -1058,12 +1080,12 @@ class MERIDIAN:
         self.fit_route_["rows"] = "landmarks"
         return self
 
-    def _every_row_device(self) -> torch.device:
+    def _every_row_device(self) -> xp.device:
         """The device for maps of every row. On a GPU they need cuda-bindings; without them the CPU is faster than PyTorch's own operations on the GPU."""
         from ._opt_cuda import _get_driver
 
         dev = get_device(self.device_str)
-        return torch.device("cpu") if dev.type == "cuda" and _get_driver() is None else dev
+        return xp.device("cpu") if dev.type == "cuda" and _get_driver() is None else dev
 
     def _optimize_every_row(self, X, **options) -> str | None:
         """Fit all rows of X, or return the reason why not."""
@@ -1074,13 +1096,14 @@ class MERIDIAN:
         dev, N, D = self._every_row_device(), int(X.shape[0]), int(X.shape[1])
         if dev != get_device(self.device_str):
             warnings.warn('The GPU needs cuda-bindings (pip install "meridian-embed[cuda]"); fitting on the CPU instead.', RuntimeWarning, stacklevel=4)
+        xp.require_backend(dev)
         need = _all_rows_memory(N, D, self.n_neighbors, default_n_macro(N, self.n_macro), grid_size=self.grid_size)
         if dev.type == "cuda":
             from ._allrows import kernel_sources
             from ._cuda import compile_ahead
-            compile_ahead(torch.cuda.current_device() if dev.index is None else dev.index, kernel_sources(N, self.n_neighbors))
-            raw_free = torch.cuda.mem_get_info(dev)[0]
-            free = raw_free + torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
+            compile_ahead(xp.cuda.current_device() if dev.index is None else dev.index, kernel_sources(N, self.n_neighbors))
+            raw_free = xp.cuda.mem_get_info(dev)[0]
+            free = raw_free + xp.cuda.memory_reserved(dev) - xp.cuda.memory_allocated(dev)
         else:
             from ._kernels_cpu import compile_ahead
             compile_ahead(free_memory())
@@ -1094,7 +1117,7 @@ class MERIDIAN:
             except (MeshCrowdingFallback, MemoryError, RuntimeError) as exc:
                 if isinstance(exc, MeshCrowdingFallback):
                     return str(exc)
-                if isinstance(exc, (MemoryError, torch.cuda.OutOfMemoryError)) or "out of memory" in str(exc).lower():
+                if isinstance(exc, (MemoryError, xp.cuda.OutOfMemoryError)) or "out of memory" in str(exc).lower():
                     return f"out of main memory with all {N:,} rows ({type(exc).__name__}), {free / 2**30:.1f} GB were free"
                 raise
 
@@ -1105,9 +1128,11 @@ class MERIDIAN:
             if not streamed and need > free:
                 continue
             if streamed or need > raw_free:
-                torch.cuda.empty_cache()
+                xp.cuda.empty_cache()
             if streamed:
-                ok_s, s_reason = possible_reason(N, D, dev, self.grid_size, k_local=self.n_neighbors, n_macro=n_mac)
+                # First the features, graph and common targets. Check the full
+                # hierarchy before encoding it, when its sizes are known.
+                ok_s, s_reason = possible_reason(N, D, dev, self.grid_size, k_local=self.n_neighbors, n_macro=n_mac, depths=1)
                 if not ok_s:
                     if s_reason:
                         reason = s_reason
@@ -1127,7 +1152,7 @@ class MERIDIAN:
                     self._fit_reference(X, atlas=False, all_rows=True, **options)
                     self._fit_streamed = False
                 return None
-            except (torch.cuda.OutOfMemoryError, MeshCrowdingFallback, HostMemoryShortage, OSError, RuntimeError) as exc:
+            except (xp.cuda.OutOfMemoryError, MeshCrowdingFallback, HostMemoryShortage, OSError, RuntimeError) as exc:
                 if isinstance(exc, MeshCrowdingFallback):
                     reason = str(exc)
                     break
@@ -1141,8 +1166,8 @@ class MERIDIAN:
                     reason = f"out of GPU memory with all {N:,} rows ({type(exc).__name__}), {free / 2**30:.1f} GB were free"
                 else:
                     raise
-            torch.cuda.empty_cache()
-        torch.cuda.empty_cache()
+            xp.cuda.empty_cache()
+        xp.cuda.empty_cache()
         return reason
 
     def _fit_empty_latent(self, n_samples: int) -> "MERIDIAN":
@@ -1159,8 +1184,8 @@ class MERIDIAN:
         self.alpha_geo_ = 0.0
         self.geodesic_diag_ = {"alpha_geo": 0.0, "components": []}
         self._is_atlas = False
-        self._X_ref = torch.empty((n, 0), dtype=torch.float32)
-        self._Y_ref = torch.empty((n, 0), dtype=torch.float32)
+        self._X_ref = xp.empty((n, 0), dtype=xp.float32)
+        self._Y_ref = xp.empty((n, 0), dtype=xp.float32)
         self._n_ref = n
         self._dev_cache = None
         return self
@@ -1189,9 +1214,9 @@ class MERIDIAN:
         dev = self._every_row_device() if all_rows else get_device(self.device_str)
         knn_valid = None
         is_cuda = dev.type == "cuda"
-        mass_pt_t: torch.Tensor | None = None
+        mass_pt_t: xp.Tensor | None = None
         if sample_weights is not None:
-            mass_pt_t = torch.as_tensor(sample_weights, device=dev, dtype=torch.float32).clamp_min(1e-6)
+            mass_pt_t = xp.as_tensor(sample_weights, device=dev, dtype=xp.float32).clamp_min(1e-6)
 
         if metric == "precomputed":
             pre = parse_precomputed_fit(X_arr, self.n_neighbors, self.n_macro, self.alpha_seed, self.seed, dev)
@@ -1246,15 +1271,14 @@ class MERIDIAN:
                 N, D = int(X_src.shape[0]), int(X_src.shape[1])
 
             if start is not None:
+                # A joint update receives old + new rows already normalized.
+                # Their storage must agree with the graph's address space.
                 if pages is None:
-                    X_t = torch.as_tensor(X_src, device=dev, dtype=torch.float32).clone()
+                    X_t = xp.as_tensor(X_src, device=dev, dtype=xp.float32).clone()
                 else:
                     from ._stream import Rows
                     X_t = Rows(pages, (N, D))
-                    step_n = max(512, (1 << 24) // max(D, 1))
-                    for a in range(0, N, step_n):
-                        b = min(a + step_n, N)
-                        X_t[a:b] = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), dtype=torch.float32)
+                    X_t.source.host.copy_(xp.as_tensor(X_src, dtype=xp.float32))
             elif is_cuda and not is_sp and not is_backed_x:
                 X_t = None
                 if pages is None and all_rows and metric == "euclidean" and x_mean_override is None and x_scale_override is None:
@@ -1268,32 +1292,32 @@ class MERIDIAN:
                     # Chunked on-GPU float64 centering -> 65x faster than CPU NumPy AND <=128 MB transient VRAM!
                     step_n = max(512, (1 << 24) // max(D, 1))
                     from ._stream import Rows
-                    X_t = torch.empty((N, D), device=dev, dtype=torch.float32) if pages is None else Rows(pages, (N, D))
+                    X_t = xp.empty((N, D), device=dev, dtype=xp.float32) if pages is None else Rows(pages, (N, D))
                     if metric == "euclidean" and x_mean_override is not None and x_scale_override is not None:
                         x_mean = np.asarray(x_mean_override, dtype=np.float64)
                         x_scale = float(x_scale_override)
-                        x_mean_t = torch.as_tensor(x_mean, device=dev, dtype=torch.float64)
+                        x_mean_t = xp.as_tensor(x_mean, device=dev, dtype=xp.float64)
                         for a in range(0, N, step_n):
                             b = min(a + step_n, N)
-                            t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
+                            t_blk = xp.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
                             t64 = t_blk.double()
-                            if not bool(torch.isfinite(t64).all().item()):
+                            if not bool(xp.isfinite(t64).all().item()):
                                 raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
                             X_t[a:b] = ((t64 - x_mean_t.unsqueeze(0)) / x_scale).float()
                     elif metric == "euclidean":
-                        col_sum = torch.zeros(D, device=dev, dtype=torch.float64)
+                        col_sum = xp.zeros(D, device=dev, dtype=xp.float64)
                         for a in range(0, N, step_n):
                             b = min(a + step_n, N)
-                            t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
+                            t_blk = xp.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
                             t64 = t_blk.double()
-                            if not bool(torch.isfinite(t64).all().item()):
+                            if not bool(xp.isfinite(t64).all().item()):
                                 raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
                             col_sum.add_(t64.sum(dim=0))
                         x_mean_t = col_sum / float(N)
-                        sq_sum = torch.zeros((), device=dev, dtype=torch.float64)
+                        sq_sum = xp.zeros((), device=dev, dtype=xp.float64)
                         for a in range(0, N, step_n):
                             b = min(a + step_n, N)
-                            t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
+                            t_blk = xp.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
                             c64 = t_blk.double() - x_mean_t.unsqueeze(0)
                             if c64.is_cuda:
                                 sq_sum.add_((c64 * c64).sum())
@@ -1307,7 +1331,7 @@ class MERIDIAN:
                         if all_rows or x_scale < 1e-30 or x_scale > 1e30:                    # rounded once, as transform() rounds its queries
                             for a in range(0, N, step_n):
                                 b = min(a + step_n, N)
-                                t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
+                                t_blk = xp.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
                                 X_t[a:b] = ((t_blk.double() - x_mean_t.unsqueeze(0)) / x_scale).float()
                         else:
                             X_t.div_(x_scale)
@@ -1315,14 +1339,14 @@ class MERIDIAN:
                     else:
                         for a in range(0, N, step_n):
                             b = min(a + step_n, N)
-                            t_blk = torch.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
+                            t_blk = xp.as_tensor(np.ascontiguousarray(X_src[a:b]), device=dev)
                             t64 = t_blk.double()
-                            if not bool(torch.isfinite(t64).all().item()):
+                            if not bool(xp.isfinite(t64).all().item()):
                                 raise ValueError("Input X contains NaN or Inf values; clean or impute before calling fit().")
                             if metric == "correlation":
                                 t64 = _center_rows(t64)
                             norms = t64.norm(dim=1, keepdim=True)
-                            t64 = t64 / torch.where(norms > 0.0, norms, torch.ones_like(norms))
+                            t64 = t64 / xp.where(norms > 0.0, norms, xp.ones_like(norms))
                             X_t[a:b] = t64.float()
                         x_mean, x_scale = None, 1.0
                     self._x_mean = x_mean
@@ -1337,13 +1361,13 @@ class MERIDIAN:
                 self._x_mean = x_mean
                 self._x_scale = x_scale
                 from ._stream import Rows
-                X_t = torch.empty((N, D), device=dev, dtype=torch.float32) if pages is None else Rows(pages, (N, D))
+                X_t = xp.empty((N, D), device=dev, dtype=xp.float32) if pages is None else Rows(pages, (N, D))
                 step_n = max(256, (1 << 26) // max(D * 8, 1))
                 for a in range(0, N, step_n):
                     b = min(a + step_n, N)
                     part = X_src if (is_sp and a == 0 and b == N) else X_src[a:b]
                     blk_f32 = normalize_rows_float32(part, metric, x_mean, x_scale)
-                    X_t[a:b] = torch.as_tensor(blk_f32, device=dev, dtype=torch.float32)
+                    X_t[a:b] = xp.as_tensor(blk_f32, device=dev, dtype=xp.float32)
 
             first = copy_of = None
             if all_rows:
@@ -1374,7 +1398,7 @@ class MERIDIAN:
                     row_of, knn_idx, knn_dists, row_list, found, links = fit_graph(X_t, k_shell, k_eff, seed=self.seed)
                 else:
                     row_of, knn_idx, knn_dists, row_list, found = probe_knn(X_t, k_shell, seed=self.seed)
-                ivf_centroids, ivf_assign, self._n_probe_eff = found.centers.cpu(), row_list.to(torch.int32).cpu(), found.probes
+                ivf_centroids, ivf_assign, self._n_probe_eff = found.centers.cpu(), row_list.to(xp.int32).cpu(), found.probes
                 del found
             elif not need_ivf:
                 ivf_centroids = None
@@ -1466,10 +1490,10 @@ class MERIDIAN:
                         self._macro_assign_ref = macro_assign.detach().cpu()
                     alpha_pt = (B_vals * geo_diag["alpha_patch"].to(dev)[lm_idx]).sum(dim=1)
             else:
-                with torch.no_grad():
+                with xp.no_grad():
                     cn = (macro_centroids * macro_centroids).sum(dim=1)
-                    D_macro = torch.sqrt(
-                        torch.clamp(cn.unsqueeze(1) + cn.unsqueeze(0) - 2.0 * (macro_centroids @ macro_centroids.T if macro_centroids.is_cuda else __import__("meridian._cpu", fromlist=["mm_bt"]).mm_bt(macro_centroids, macro_centroids)), min=0.0)
+                    D_macro = xp.sqrt(
+                        xp.clamp(cn.unsqueeze(1) + cn.unsqueeze(0) - 2.0 * (macro_centroids @ macro_centroids.T if macro_centroids.is_cuda else __import__("meridian._cpu", fromlist=["mm_bt"]).mm_bt(macro_centroids, macro_centroids)), min=0.0)
                     )
                     D_macro.fill_diagonal_(0.0)
                 alpha_geo = 0.0
@@ -1478,8 +1502,8 @@ class MERIDIAN:
                 from ._far_links import FarLinks
                 knn_idx_loc = stretch = None
                 if alpha_geo > 0.0:
-                    straight = torch.cdist(macro_centroids.double(), macro_centroids.double()).fill_diagonal_(1.0).clamp_min(1e-30)
-                    stretch = torch.nan_to_num(D_macro.double() / straight, posinf=1e6).clamp_(1.0, 1e6).fill_diagonal_(1.0)
+                    straight = xp.cdist(macro_centroids.double(), macro_centroids.double()).fill_diagonal_(1.0).clamp_min(1e-30)
+                    stretch = xp.nan_to_num(D_macro.double() / straight, posinf=1e6).clamp_(1.0, 1e6).fill_diagonal_(1.0)
                 if links is None or stretch is not None:
                     links = FarLinks(X_t, row_list, k_eff, seed=self.seed, patch=macro_assign, stretch=stretch, defer_reverse=is_cuda)
                     if is_cuda and links.levels:
@@ -1489,16 +1513,16 @@ class MERIDIAN:
         self.geodesic_diag_ = geo_diag
 
         high_dim = (1.0 - w_2d) * (1.0 - alpha_geo)
-        finite_macro = torch.isfinite(D_macro)
+        finite_macro = xp.isfinite(D_macro)
         off = D_macro[finite_macro & (D_macro > 1e-9)]
-        med_d_macro = float(torch.median(off).item()) if off.numel() > 0 else 1.0
-        m_tilde = torch.clamp(lm_mass, min=1.0)
-        m_tilde = m_tilde / torch.clamp(m_tilde.mean(), min=1e-12)
+        med_d_macro = float(xp.median(off).item()) if off.numel() > 0 else 1.0
+        m_tilde = xp.clamp(lm_mass, min=1.0)
+        m_tilde = m_tilde / xp.clamp(m_tilde.mean(), min=1e-12)
 
         # 4. Globally unique rank-d Gram scaffold + convex-hull soft barycenter start (outlier-proof)
         R0_init = float(self.init_radius)
         comp = float(getattr(self, "compression", 0.0))
-        D_init = torch.where(finite_macro, D_macro, torch.full_like(D_macro, med_d_macro))
+        D_init = xp.where(finite_macro, D_macro, xp.full_like(D_macro, med_d_macro))
         D_sc_base = d_z0 if (d_z0 is not None and comp == 0.0) else D_init
         D_scaffold = D_sc_base.clamp_min(0.0).pow(1.0 - comp) if comp > 0.0 else D_sc_base
         if out_dim == 2:
@@ -1510,57 +1534,57 @@ class MERIDIAN:
             # (alpha_geo > 0), classical MDS on D^2 can fold a sheet in the presence of far blobs;
             # 40 mass-weighted SMACOF steps on D_scaffold (small macro graph, ~2 ms) yield a metric-faithful start.
             if alpha_geo > 0.0 and not all_rows and self.init == "pca" and D_scaffold.shape[0] >= 4:
-                with torch.no_grad():
+                with xp.no_grad():
                     M_s = D_scaffold.shape[0]
                     ws = lm_mass / lm_mass.sum().clamp_min(1e-12)
                     ws = ws.clamp_min(0.1 / M_s)
                     ws = (ws / ws.sum()).double()
                     cached_sm = geo_diag.get("smacof_Z") if comp == 0.0 else None
                     if cached_sm is not None and cached_sm.shape == (M_s, 2):
-                        Z_sm = cached_sm.to(device=dev, dtype=torch.float32)
+                        Z_sm = cached_sm.to(device=dev, dtype=xp.float32)
                     else:
                         Ws = ws[:, None] * ws[None, :]
                         Ws.fill_diagonal_(0.0)
                         Ds = D_scaffold.double()
-                        Ls = torch.diag(Ws.sum(1)) - Ws + ws[:, None] * ws[None, :]
-                        L_ch = torch.linalg.cholesky(Ls + 1e-10 * torch.eye(M_s, device=dev, dtype=torch.float64))
+                        Ls = xp.diag(Ws.sum(1)) - Ws + ws[:, None] * ws[None, :]
+                        L_ch = xp.linalg.cholesky(Ls + 1e-10 * xp.eye(M_s, device=dev, dtype=xp.float64))
                         WDs = Ws * Ds
                         Z64 = Z0.double()
-                        dz0 = torch.cdist(Z64, Z64)
+                        dz0 = xp.cdist(Z64, Z64)
                         Z64 = Z64 * float((Ws * Ds).sum() / (Ws * dz0).sum().clamp_min(1e-12))
                         for _ in range(40):
-                            dz = torch.cdist(Z64, Z64)
-                            B_off = torch.where(dz > 1e-12, -WDs / dz.clamp_min(1e-12), torch.zeros_like(WDs))
+                            dz = xp.cdist(Z64, Z64)
+                            B_off = xp.where(dz > 1e-12, -WDs / dz.clamp_min(1e-12), xp.zeros_like(WDs))
                             B_off.fill_diagonal_(0.0)
-                            Bs = B_off + torch.diag(-B_off.sum(1))
-                            Z_n = torch.cholesky_solve(Bs @ Z64, L_ch)
+                            Bs = B_off + xp.diag(-B_off.sum(1))
+                            Z_n = xp.cholesky_solve(Bs @ Z64, L_ch)
                             Z_n -= (ws[:, None] * Z_n).sum(0, keepdim=True)
-                            if float(torch.norm(Z_n - Z64) / torch.norm(Z64).clamp_min(1e-12)) < 1e-4:
+                            if float(xp.norm(Z_n - Z64) / xp.norm(Z64).clamp_min(1e-12)) < 1e-4:
                                 Z64 = Z_n
                                 break
                             Z64 = Z_n
                         Z_sm = Z64.float()
                     zn0 = (Z_sm * Z_sm).sum(1)
-                    zd0 = torch.sqrt((zn0[:, None] + zn0[None, :] - 2.0 * (Z_sm @ Z_sm.T)).clamp_min(0.0))
+                    zd0 = xp.sqrt((zn0[:, None] + zn0[None, :] - 2.0 * (Z_sm @ Z_sm.T)).clamp_min(0.0))
                     off0 = zd0[zd0 > 1e-6]
                     if off0.numel() > 0:
-                        Z_sm = Z_sm * (R0_init / float(torch.median(off0).item()))
+                        Z_sm = Z_sm * (R0_init / float(xp.median(off0).item()))
                     # Procrustes-align Z_sm onto Z0 and blend continuously with alpha_geo in [0, 1]
                     # so alpha_geo -> 0+ converges continuously to classical MDS with zero cliff.
                     ws_f = ws.float()[:, None]
                     Z_pca_c = Z0 - (ws_f * Z0).sum(0, keepdim=True)
                     Z_sm_c = Z_sm - (ws_f * Z_sm).sum(0, keepdim=True)
                     H_proc = (Z_sm_c * ws_f).T @ Z_pca_c
-                    U_p, _, Vt_p = torch.linalg.svd(H_proc)
+                    U_p, _, Vt_p = xp.linalg.svd(H_proc)
                     R_proc = U_p @ Vt_p
                     Z_sm_aligned = Z_sm_c @ R_proc
                     a_blend = float(max(0.0, min(1.0, alpha_geo)))
                     Z_blend = Z0 + a_blend * (Z_sm_aligned - Z_pca_c)
                     zn1 = (Z_blend * Z_blend).sum(1)
-                    zd1 = torch.sqrt((zn1[:, None] + zn1[None, :] - 2.0 * (Z_blend @ Z_blend.T)).clamp_min(0.0))
+                    zd1 = xp.sqrt((zn1[:, None] + zn1[None, :] - 2.0 * (Z_blend @ Z_blend.T)).clamp_min(0.0))
                     off1 = zd1[zd1 > 1e-6]
                     if off1.numel() > 0:
-                        Z0 = Z_blend * (1.0 + a_blend * (R0_init / float(torch.median(off1).item()) - 1.0))
+                        Z0 = Z_blend * (1.0 + a_blend * (R0_init / float(xp.median(off1).item()) - 1.0))
                     else:
                         Z0 = Z_blend
         else:
@@ -1573,9 +1597,9 @@ class MERIDIAN:
         if all_rows and start is None:
             from ._allrows import stress_layout
             Z0 = stress_layout(D_scaffold, lm_mass, Z0, charts if comp == 0.0 else ())
-        with torch.no_grad():
+        with xp.no_grad():
             if start is not None:
-                Y = torch.as_tensor(start, device=dev, dtype=torch.float32)[row_of if first is None else first[row_of]]
+                Y = xp.as_tensor(start, device=dev, dtype=xp.float32)[row_of if first is None else first[row_of]]
             else:
                 Y = (B_vals.unsqueeze(2) * Z0[lm_idx]).sum(dim=1)
                 Y = Y - Y.mean(dim=0, keepdim=True)
@@ -1585,8 +1609,8 @@ class MERIDIAN:
                     from ._cpu import det_std
                     y_std = det_std(Y).clamp_min(1e-6)
                 Y = Y * (R0_init / y_std)
-                gen_cpu = torch.Generator(device="cpu").manual_seed(self.seed + 17)
-                Y = Y + torch.randn((N, out_dim), generator=gen_cpu, dtype=torch.float32).to(dev) * (0.01 * R0_init)
+                gen_cpu = xp.Generator(device="cpu").manual_seed(self.seed + 17)
+                Y = Y + xp.randn((N, out_dim), generator=gen_cpu, dtype=xp.float32).to(dev) * (0.01 * R0_init)
 
             # 5. Prepare unified Gauss-developable point-to-landmark & patch-centroid targets
             use_global = float(self.gamma_macro) > 0.0 and N >= 8
@@ -1619,9 +1643,13 @@ class MERIDIAN:
                 D_macro_fit = D_macro
                 med_d_macro_fit = med_d_macro
                 if all_rows:
-                    from ._targets_cuda import PatchTargets
-                    if is_cuda and pages is None:
-                        self._check_target_memory(levels, lm_idx, M_macro, N, X_t)
+                    from ._targets_cuda import PatchTargets, code_bytes
+                    if is_cuda:
+                        required = code_bytes(levels, N, M_macro)
+                        if pages is None:
+                            self._check_target_memory(required, dev, N, X_t)
+                        else:
+                            pages.check_pending(graph, links, required)
                     pop_state = PatchTargets(
                         X_t, lm_idx, B_vals, M_macro, float(w_2d), levels,
                         D_init=(D_init if alpha_pt is not None else None), alpha_pt=alpha_pt,
@@ -1644,11 +1672,11 @@ class MERIDIAN:
                         L = min(N, min(256, max(64, int(round(64.0 * max(deff, 1.0))))))
                     else:
                         L = min(64, N)
-                    lm_pts = torch.randperm(
-                        N, generator=torch.Generator(device="cpu").manual_seed(self.seed + 23)
+                    lm_pts = xp.randperm(
+                        N, generator=xp.Generator(device="cpu").manual_seed(self.seed + 23)
                     )[:L].to(dev)
                     if X_t is not None:
-                        T_amb = torch.cdist(X_t, X_t[lm_pts], compute_mode="donot_use_mm_for_euclid_dist")
+                        T_amb = xp.cdist(X_t, X_t[lm_pts], compute_mode="donot_use_mm_for_euclid_dist")
                         if alpha_pt is not None:
                             D_m_lm = (D_init[:, lm_idx[lm_pts]] * B_vals[lm_pts].unsqueeze(0)).sum(dim=2)
                             T_geo = (B_vals.unsqueeze(2) * D_m_lm[lm_idx]).sum(dim=1)
@@ -1656,24 +1684,24 @@ class MERIDIAN:
                             T_mat = (1.0 - alpha_pair) * T_amb + alpha_pair * T_geo
                         else:
                             T_mat = T_amb
-                        fin_T = torch.ones_like(T_mat, dtype=torch.bool)
+                        fin_T = xp.ones_like(T_mat, dtype=xp.bool)
                     else:
                         # Precomputed graph: mask unreachable (infinite) inter-component pairs cleanly!
-                        D_fin_mask = finite_macro.to(torch.float32)
-                        D_zero = torch.where(finite_macro, D_macro, torch.zeros_like(D_macro))
+                        D_fin_mask = finite_macro.to(xp.float32)
+                        D_zero = xp.where(finite_macro, D_macro, xp.zeros_like(D_macro))
                         b_lm = B_vals[lm_pts]
                         reach_m_lm = (D_fin_mask[:, lm_idx[lm_pts]] * b_lm.unsqueeze(0)).sum(dim=2)
                         num_m_lm = (D_zero[:, lm_idx[lm_pts]] * b_lm.unsqueeze(0)).sum(dim=2)
-                        d_m_lm = torch.where(reach_m_lm > 1e-6, num_m_lm / reach_m_lm.clamp_min(1e-6), torch.zeros_like(num_m_lm))
-                        r_pt = (B_vals.unsqueeze(2) * (reach_m_lm > 1e-6).to(torch.float32)[lm_idx]).sum(dim=1)
+                        d_m_lm = xp.where(reach_m_lm > 1e-6, num_m_lm / reach_m_lm.clamp_min(1e-6), xp.zeros_like(num_m_lm))
+                        r_pt = (B_vals.unsqueeze(2) * (reach_m_lm > 1e-6).to(xp.float32)[lm_idx]).sum(dim=1)
                         t_num = (B_vals.unsqueeze(2) * d_m_lm[lm_idx]).sum(dim=1)
                         fin_T = r_pt > 1e-6
-                        T_mat = torch.where(fin_T, t_num / r_pt.clamp_min(1e-6), torch.zeros_like(t_num))
+                        T_mat = xp.where(fin_T, t_num / r_pt.clamp_min(1e-6), xp.zeros_like(t_num))
 
                     if bool(fin_T.all()):
                         flat = T_mat.reshape(-1)
-                        order = torch.argsort(flat)
-                        ranks = torch.empty_like(flat)
+                        order = xp.argsort(flat)
+                        ranks = xp.empty_like(flat)
                         hd_w = (1.0 - w_2d) * (1.0 - alpha_pair) if (alpha_pt is not None and X_t is not None) else ((1.0 - w_2d) * (1.0 - alpha_pt.unsqueeze(1)) if alpha_pt is not None else high_dim)
                         _dsum = (lambda t: t.sum()) if is_cuda else __import__("meridian._cpu", fromlist=["det_sum"]).det_sum
                         _dmean = (lambda t: t.mean()) if is_cuda else __import__("meridian._cpu", fromlist=["det_mean"]).det_mean
@@ -1682,19 +1710,19 @@ class MERIDIAN:
                             wf_row = mass_pt_t / _dsum(mass_pt_t).clamp_min(1e-12)
                             wf_flat = wf_row.unsqueeze(1).expand(N, L).reshape(-1)
                             ws = wf_flat[order].double()
-                            ranks[order] = ((torch.cumsum(ws, dim=0) - 0.5 * ws) / _dsum(ws).clamp_min(1e-12)).to(flat.dtype)
+                            ranks[order] = ((xp.cumsum(ws, dim=0) - 0.5 * ws) / _dsum(ws).clamp_min(1e-12)).to(flat.dtype)
                             w2 = (wf_row / float(L)).unsqueeze(1)
-                            def _wz(mat: torch.Tensor) -> torch.Tensor:
+                            def _wz(mat: xp.Tensor) -> xp.Tensor:
                                 mu_m = _dsum(w2 * mat)
-                                sd_m = torch.sqrt(_dsum(w2 * (mat - mu_m).square()) + 1e-12)
+                                sd_m = xp.sqrt(_dsum(w2 * (mat - mu_m).square()) + 1e-12)
                                 return (mat - mu_m) / sd_m
                             B_rk = _wz(ranks.view(N, L))
-                            B_raw = _wz(torch.sqrt(T_mat + 1e-6))
+                            B_raw = _wz(xp.sqrt(T_mat + 1e-6))
                             B_tgt = _wz((1.0 - hd_w) * B_raw + hd_w * B_rk).contiguous()
                         else:
-                            ranks[order] = torch.linspace(0.0, 1.0, flat.numel(), device=dev, dtype=torch.float32)
+                            ranks[order] = xp.linspace(0.0, 1.0, flat.numel(), device=dev, dtype=xp.float32)
                             B_rk = ranks.view(N, L)
-                            B_raw = torch.sqrt(T_mat + 1e-6)
+                            B_raw = xp.sqrt(T_mat + 1e-6)
                             B_rk = (B_rk - _dmean(B_rk)) / _dstd(B_rk).clamp_min(1e-6)
                             B_raw = (B_raw - _dmean(B_raw)) / _dstd(B_raw).clamp_min(1e-6)
                             B_tgt = (1.0 - hd_w) * B_raw + hd_w * B_rk
@@ -1702,17 +1730,17 @@ class MERIDIAN:
                     else:
                         # Disconnected precomputed graph: rank & standardize strictly over reachable finite pairs
                         B_mask = fin_T
-                        idx_f = torch.nonzero(fin_T.reshape(-1), as_tuple=False).squeeze(1)
-                        B_tgt = torch.zeros((N, L), device=dev, dtype=torch.float32)
+                        idx_f = xp.nonzero(fin_T.reshape(-1), as_tuple=False).squeeze(1)
+                        B_tgt = xp.zeros((N, L), device=dev, dtype=xp.float32)
                         if idx_f.numel() >= 4:
                             vals_f = T_mat.reshape(-1)[idx_f]
-                            ord_f = torch.argsort(vals_f)
-                            rk_f = torch.empty_like(vals_f)
-                            rk_f[ord_f] = torch.linspace(0.0, 1.0, vals_f.numel(), device=dev, dtype=torch.float32)
+                            ord_f = xp.argsort(vals_f)
+                            rk_f = xp.empty_like(vals_f)
+                            rk_f[ord_f] = xp.linspace(0.0, 1.0, vals_f.numel(), device=dev, dtype=xp.float32)
                             _dm = (lambda t: t.mean()) if is_cuda else __import__("meridian._cpu", fromlist=["det_mean"]).det_mean
                             _ds = (lambda t: t.std()) if is_cuda else __import__("meridian._cpu", fromlist=["det_std"]).det_std
                             rk_f = (rk_f - _dm(rk_f)) / _ds(rk_f).clamp_min(1e-6)
-                            raw_f = torch.sqrt(vals_f + 1e-6)
+                            raw_f = xp.sqrt(vals_f + 1e-6)
                             raw_f = (raw_f - _dm(raw_f)) / _ds(raw_f).clamp_min(1e-6)
                             comb_f = (1.0 - high_dim) * raw_f + high_dim * rk_f
                             comb_f = (comb_f - _dm(comb_f)) / _ds(comb_f).clamp_min(1e-6)
@@ -1721,24 +1749,24 @@ class MERIDIAN:
 
                 _ps = (lambda t: t.sum()) if is_cuda else __import__("meridian._cpu", fromlist=["det_sum"]).det_sum
                 m_w = lm_mass / _ps(lm_mass).clamp_min(1e-12)
-                W_p = (m_w.unsqueeze(1) * m_w.unsqueeze(0)) * (1.0 - torch.eye(M_macro, device=dev, dtype=torch.float32)) * finite_macro.to(torch.float32)
+                W_p = (m_w.unsqueeze(1) * m_w.unsqueeze(0)) * (1.0 - xp.eye(M_macro, device=dev, dtype=xp.float32)) * finite_macro.to(xp.float32)
                 w_p_sum = _ps(W_p)
                 has_patch = bool((w_p_sum > 1e-12).item()) and M_macro >= 4
                 if has_patch:
                     W_p = W_p / w_p_sum
-                    D_p_safe = torch.where(finite_macro, D_macro_fit, torch.zeros_like(D_macro_fit))
-                    Bp_lin = torch.sqrt(D_p_safe + 1e-6)
-                    Bp_log = torch.log1p(torch.sqrt(D_p_safe / max(med_d_macro_fit, 1e-6) + 1e-6))
-                    mu_l = _ps(W_p * Bp_lin); sig_l = torch.sqrt(_ps(W_p * (Bp_lin - mu_l).square()) + 1e-12)
-                    mu_g = _ps(W_p * Bp_log); sig_g = torch.sqrt(_ps(W_p * (Bp_log - mu_g).square()) + 1e-12)
+                    D_p_safe = xp.where(finite_macro, D_macro_fit, xp.zeros_like(D_macro_fit))
+                    Bp_lin = xp.sqrt(D_p_safe + 1e-6)
+                    Bp_log = xp.log1p(xp.sqrt(D_p_safe / max(med_d_macro_fit, 1e-6) + 1e-6))
+                    mu_l = _ps(W_p * Bp_lin); sig_l = xp.sqrt(_ps(W_p * (Bp_lin - mu_l).square()) + 1e-12)
+                    mu_g = _ps(W_p * Bp_log); sig_g = xp.sqrt(_ps(W_p * (Bp_log - mu_g).square()) + 1e-12)
                     Bp_comb = (1.0 - high_dim) * ((Bp_lin - mu_l) / sig_l) + high_dim * ((Bp_log - mu_g) / sig_g)
                     mu_bp = _ps(W_p * Bp_comb)
-                    sig_bp = torch.sqrt(_ps(W_p * (Bp_comb - mu_bp).square()) + 1e-12)
+                    sig_bp = xp.sqrt(_ps(W_p * (Bp_comb - mu_bp).square()) + 1e-12)
                     Bp_mat = (Bp_comb - mu_bp) / sig_bp
                     inv_m_norm = (1.0 / lm_mass.clamp_min(1.0)).unsqueeze(1)
                     if comp > 0.0:
                         target_comp = macro_target(D_macro, lm_mass, blend=high_dim, exponent=1.0 - comp, n_components=out_dim)
-                        W_comp = (m_tilde.unsqueeze(1) * m_tilde.unsqueeze(0)) * finite_macro.to(torch.float32)
+                        W_comp = (m_tilde.unsqueeze(1) * m_tilde.unsqueeze(0)) * finite_macro.to(xp.float32)
                         W_comp.fill_diagonal_(0.0)
 
             # 6. Unified Phase-A + dimensionless self-stopping Phase-B optimization
@@ -1773,8 +1801,8 @@ class MERIDIAN:
                     from ._affine import AffineRows, materialize
                     from ._edge_storage import compress
                     compact = isinstance(X_t, AffineRows)
-                    ref_src_rows = (row_of if first is None else first[row_of]).to(torch.int32).cpu()
-                    saved = (X_src, ref_src_rows.numpy(), X_t.shift.cpu(), X_t.scale) if compact else X_t.cpu()
+                    ref_src_rows = (row_of if first is None else first[row_of]).to(xp.int32).cpu()
+                    saved = (X_src, ref_src_rows.numpy(), X_t.shift.cpu().numpy(), X_t.scale) if compact else X_t.cpu()
                     aside = [saved, row_of.cpu(), None if copy_of is None else copy_of.cpu()]                    # not needed on the device until the map is done
                     del saved, X_t, row_of, row_list, first, copy_of, macro_assign, pop_state
                     near = graph.idx[:, ranks].cpu()                                     # before the graph is packed
@@ -1792,7 +1820,7 @@ class MERIDIAN:
                         del how, graph, links
                         Y = ascend(Y, near.to(dev), k_eff, known, n_total if n_epochs is None else n_epochs)
                         if compact:
-                            aside[0] = ready.result()
+                            aside[0] = xp.from_numpy(ready.result())
                     del ready, near
                     row_of, copy_of = (t if t is None else t.to(dev) for t in aside[1:])
                 else:
@@ -1827,11 +1855,11 @@ class MERIDIAN:
             Z_final = _compute_barycenters(Y, lm_idx, B_vals_zf, lm_mass)
             zn = (Z_final * Z_final).sum(dim=1)
             if Z_final.is_cuda:
-                zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
+                zd = xp.sqrt(xp.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
             else:
                 from ._cpu import mm_bt
-                zd = torch.sqrt(torch.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * mm_bt(Z_final, Z_final), min=0.0))
-            R0_final = float(torch.median(zd[zd > 1e-6]).item()) if (zd > 1e-6).any() else R0_init
+                zd = xp.sqrt(xp.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * mm_bt(Z_final, Z_final), min=0.0))
+            R0_final = float(xp.median(zd[zd > 1e-6]).item()) if (zd > 1e-6).any() else R0_init
 
         self._med_d_macro = med_d_macro
         self._R0 = R0_final
@@ -1843,11 +1871,11 @@ class MERIDIAN:
         self._list_links = None
         if all_rows:
             # Every different row is the reference of transform(), in the order of the inverted lists: row i of the data is its row _row_ref[i]
-            at = torch.empty_like(row_of)
-            at[row_of] = torch.arange(N, device=dev)
+            at = xp.empty_like(row_of)
+            at[row_of] = xp.arange(N, device=dev)
             at = at if copy_of is None else at[copy_of]
-            self._row_ref = at.to(torch.int32).cpu()
-            self._ref_ht_weights = torch.bincount(at, minlength=N).double().cpu().numpy()                 # rows of the data that it stands for
+            self._row_ref = at.to(xp.int32).cpu()
+            self._ref_ht_weights = xp.bincount(at, minlength=N).double().cpu().numpy()                 # rows of the data that it stands for
             self.embedding_ = Y[at].cpu().numpy()
             self._X_ref, self._Y_ref = (reference if aside is None else aside[0]), Y.cpu()
             self._ivf_centroids, self._ivf_assign = ivf_centroids, ivf_assign
@@ -1872,31 +1900,9 @@ class MERIDIAN:
         self._dev_cache = None
         return self
 
-    def _check_target_memory(self, levels, lm_idx, M_macro: int, N: int, X_t) -> None:
-        """Raise OutOfMemoryError now if the order targets and the mesh of a fit over all rows will not fit on the device."""
+    def _check_target_memory(self, target_bytes, dev, N: int, X_t) -> None:
+        """Check the remaining targets and mesh before device allocation."""
         from ._repulsion_cuda import finest_mesh
-        dev = lm_idx.device
-        # Exact post-partition target-table + mesh VRAM check before allocation
-        target_bytes = 0
-        row0 = lm_idx[:, 0].long()
-        pad_n = ((N + 255) // 256) * 256
-        for _lv in levels:
-            _cl = _lv["cl"]
-            if _cl is None:
-                target_bytes += pad_n * (((int(M_macro) + 3) // 4) * 4 if dev.type == "cuda" else int(M_macro))
-                continue
-            _on = _cl >= 0
-            if bool(_on.any()):
-                _sz = torch.bincount(_cl[_on].long(), minlength=int(_lv["n_comp"]))
-                _rc = _cl[row0]
-                _pr = torch.where(_rc >= 0, _sz[_rc.clamp_min(0).long()], 0)
-                if pad_n > N:
-                    _pr = torch.nn.functional.pad(_pr, (0, pad_n - N))
-                if dev.type == "cuda":
-                    words = (_pr.view(-1, 256).amax(1).long() + 3) // 4
-                    target_bytes += int(words.sum().item()) * (256 * 4)
-                else:
-                    target_bytes += int(_pr.view(-1, 256).amax(1).long().sum().item()) * 256
         g_peak = finest_mesh(N, dev.type) if self.grid_size is None else int(self.grid_size)
         from ._affine import AffineRows
         if isinstance(X_t, AffineRows):
@@ -1905,26 +1911,28 @@ class MERIDIAN:
             x_bytes = int(X_t.numel() * X_t.element_size()) if X_t is not None else 0
         mesh_bytes = int(1.8e9 * (g_peak / 4096) ** 2 + 0.3e9)
         opt_extra = max(target_bytes + int(0.25e9), target_bytes + mesh_bytes + 120 * N - x_bytes)
-        raw_free_now = torch.cuda.mem_get_info(dev)[0]
-        free_now = raw_free_now + torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
+        raw_free_now = xp.cuda.mem_get_info(dev)[0]
+        free_now = raw_free_now + xp.cuda.memory_reserved(dev) - xp.cuda.memory_allocated(dev)
         if opt_extra > free_now:
-            torch.cuda.empty_cache()
-            raw_free_now = torch.cuda.mem_get_info(dev)[0]
-            free_now = raw_free_now + torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
+            xp.cuda.empty_cache()
+            raw_free_now = xp.cuda.mem_get_info(dev)[0]
+            free_now = raw_free_now + xp.cuda.memory_reserved(dev) - xp.cuda.memory_allocated(dev)
         if opt_extra > free_now:
-            raise torch.cuda.OutOfMemoryError(
+            raise xp.cuda.OutOfMemoryError(
                 f"post-partition targets ({target_bytes / 2**30:.2f} GiB) + mesh need {opt_extra / 2**30:.2f} GiB, only {free_now / 2**30:.2f} GiB free"
             )
         if opt_extra > raw_free_now:
-            torch.cuda.empty_cache()
+            xp.cuda.empty_cache()
 
     @property
-    def _ref_rows(self) -> torch.Tensor:
+    @xp.legacy_caller
+    def _ref_rows(self) -> xp.Tensor:
         """For every row of a reference that holds every row, the first row of the data that is equal to it."""
-        rows = torch.arange(len(self._row_ref))
-        return torch.full((len(self._X_ref),), len(rows)).scatter_reduce_(0, self._row_ref.long(), rows, "amin")
+        rows = xp.arange(len(self._row_ref))
+        return xp.full((len(self._X_ref),), len(rows)).scatter_reduce_(0, self._row_ref.long(), rows, "amin")
 
-    @torch.no_grad()
+    @xp.legacy_caller
+    @xp.no_grad()
     def _keep_landmarks(self, atlas_size: int, n_new: int = 0) -> "MERIDIAN":
         """Reduce a reference of every row to atlas_size landmarks.
 
@@ -1939,15 +1947,15 @@ class MERIDIAN:
         N, lists = len(self._X_ref), self._ivf_assign.to(dev).long()
         new = (self._ref_rows >= len(self.embedding_) - n_new).to(dev)
         lists = 2 * lists + new                                                                      # the rows of a batch in a list of their own
-        in_list = torch.bincount(lists)
-        gen = torch.Generator(device=dev).manual_seed(self.seed + 29)
-        clock = torch.empty(N, device=dev, dtype=torch.float64).exponential_(generator=gen) * in_list[lists].double().sqrt()
+        in_list = xp.bincount(lists)
+        gen = xp.Generator(device=dev).manual_seed(self.seed + 29)
+        clock = xp.empty(N, device=dev, dtype=xp.float64).exponential_(generator=gen) * in_list[lists].double().sqrt()
         size, among_new = min(max(int(atlas_size), 4), N), int(new.sum())
         share = math.sqrt(among_new) / (math.sqrt(among_new) + math.sqrt(N - among_new))
         take = min(max(round(size * share), size - (N - among_new)), among_new)
-        pick = torch.cat([clock.masked_fill(new, math.inf).topk(size - take, largest=False).indices, clock.masked_fill(~new, math.inf).topk(take, largest=False).indices])
+        pick = xp.cat([clock.masked_fill(new, math.inf).topk(size - take, largest=False).indices, clock.masked_fill(~new, math.inf).topk(take, largest=False).indices])
         k = self._k_eff = min(self._k_eff, max(1, len(pick) - 1))
-        kept = torch.bincount(lists[pick], minlength=len(in_list))
+        kept = xp.bincount(lists[pick], minlength=len(in_list))
         weight = (in_list / kept.clamp_min(1))[lists[pick]]
         weight = (weight * (len(pick) / weight.sum())).float()
         chosen = pick.cpu()
@@ -1976,7 +1984,8 @@ class MERIDIAN:
         self._dev_cache = None
         return self
 
-    def _ensure_ivf(self, dev: torch.device | None = None, *, force: bool = False) -> None:
+    @xp.legacy_caller
+    def _ensure_ivf(self, dev: xp.device | None = None, *, force: bool = False) -> None:
         """Build the IVF partition lazily only when CPU, atlas, or partial_fit actually needs it."""
         if getattr(self, "metric", "euclidean") == "precomputed" or getattr(self, "_X_ref", None) is None:
             return
@@ -1994,7 +2003,7 @@ class MERIDIAN:
         self._ivf_centroids = ivf_centroids.detach().cpu()
         self._ivf_assign = ivf_assign.detach().cpu()
 
-    def _query_device(self, n_queries: int = 0) -> torch.device:
+    def _query_device(self, n_queries: int = 0) -> xp.device:
         """The device of transform(): the CPU if the GPU has no room for the reference, which may be every fitted row."""
         want = get_device(self.device_str)
         dev = self._every_row_device() if getattr(self, "_every_row", False) else want
@@ -2006,28 +2015,29 @@ class MERIDIAN:
         # Queries stream in chunks of at most min(1 << 18, (1 << 25) // D) rows; size GPU headroom for one chunk.
         q_stream = min(max(0, int(n_queries)), max(64, min(1 << 18, (1 << 25) // max(D, 1))))
         q_bytes = q_stream * (4 * D + 128)
-        free = max(0, int(torch.cuda.mem_get_info(dev)[0]) + int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
+        free = max(0, int(xp.cuda.mem_get_info(dev)[0]) + int(xp.cuda.memory_reserved(dev)) - int(xp.cuda.memory_allocated(dev)))
         if self._dev_cache is not None and self._dev_cache["dev"].type == "cuda":
             if q_bytes == 0 or q_bytes + 3e8 <= free:
                 return self._dev_cache["dev"]
             warnings.warn(f"Query chunk ({q_stream:,} of {n_queries:,} rows) needs about {(q_bytes + 3e8) / 2**30:.1f} GB of GPU memory, {free / 2**30:.1f} GB are free; "
                           "placing new rows on the CPU.", RuntimeWarning, stacklevel=4)
-            return torch.device("cpu")
+            return xp.device("cpu")
         need = N * (4 * D + 110) + q_bytes + 3e8
         if need <= free:
             return dev
         warnings.warn(f"The {N:,} reference rows need about {need / 2**30:.1f} GB of GPU memory, {free / 2**30:.1f} GB are free; "
                       "placing new rows on the CPU.", RuntimeWarning, stacklevel=4)
-        return torch.device("cpu")
+        return xp.device("cpu")
 
-    def _get_dev_state(self, dev: torch.device) -> dict:
+    @xp.legacy_caller
+    def _get_dev_state(self, dev: xp.device) -> dict:
         if self._dev_cache is not None and self._dev_cache["dev"] == dev:
             return self._dev_cache
         self._ensure_ivf(dev)
         is_pre = getattr(self, "metric", "euclidean") == "precomputed"
         old = getattr(self, "_ood_state", {})
         if "null" in old and "listed" not in old and self._X_ref is None:                # of a version that did not count it, and there are no features to count it from
-            self._ood_state = {**old, "listed": torch.ones_like(old["d_ref"])}
+            self._ood_state = {**old, "listed": xp.ones_like(old["d_ref"])}
         elif "null" not in old or ("listed" not in old and not getattr(self, "_is_atlas", False)):
             self._rebuild_query_state(dev)
         sr = self._shift_ref.to(dev) if is_pre else self.__dict__.get("_shift_ref_cache")
@@ -2053,7 +2063,7 @@ class MERIDIAN:
             "sinkhorn_gamma": float(getattr(self, "_sinkhorn_gamma", 0.5)),
             "D_macro": None if getattr(self, "_D_macro_ref", None) is None else self._D_macro_ref.to(dev),
             "macro_assign": None if getattr(self, "_macro_assign_ref", None) is None else self._macro_assign_ref.to(dev),
-            "ood_state": {k: (v.to(dev) if isinstance(v, torch.Tensor) else v) for k, v in self._ood_state.items()},
+            "ood_state": {k: (v.to(dev) if isinstance(v, xp.Tensor) else v) for k, v in self._ood_state.items()},
         }
         if not getattr(self, "_is_atlas", False):
             from ._place import FinishedMap
@@ -2068,6 +2078,7 @@ class MERIDIAN:
         self.fit(X)
         return self.embedding_.copy()
 
+    @xp.entry
     def transform_with_diagnostics(
         self,
         X_new,
@@ -2084,6 +2095,7 @@ class MERIDIAN:
         metric = getattr(self, "metric", "euclidean")
         n_q_est = int(X_new.shape[0]) if hasattr(X_new, "shape") and len(X_new.shape) >= 1 else 0
         dev = self._query_device(n_queries=n_q_est)
+        xp.require_backend(dev)
         if metric == "precomputed":
             st = self._get_dev_state(dev)
             n_ref = int(getattr(self, "_n_ref", len(self._Y_ref)))
@@ -2143,16 +2155,16 @@ class MERIDIAN:
                 return project_atlas(self, X_src, n_newton=n_newton, compute_ift=compute_ift, diagnostics=return_diagnostics)
             M, D = int(X_src.shape[0]), int(X_src.shape[1])
 
-        def _run_on(run_dev: torch.device) -> dict[str, np.ndarray]:
+        def _run_on(run_dev: xp.device) -> dict[str, np.ndarray]:
             st = self._get_dev_state(run_dev)
             x_mean = getattr(self, "_x_mean", None)
             x_scale = float(getattr(self, "_x_scale", 1.0))
             k = getattr(self, "_k_eff", min(self.n_neighbors, st["X_ref"].shape[0]))
             n_probe_eff = getattr(self, "_n_probe_eff", self.n_probe)
             if M == 0:
-                empty_q = torch.empty((0, D), device=run_dev, dtype=torch.float32)
-                empty_idx = torch.empty((0, k), device=run_dev, dtype=torch.long)
-                empty_d = torch.empty((0, k), device=run_dev, dtype=torch.float32)
+                empty_q = xp.empty((0, D), device=run_dev, dtype=xp.float32)
+                empty_idx = xp.empty((0, k), device=run_dev, dtype=xp.long)
+                empty_d = xp.empty((0, k), device=run_dev, dtype=xp.float32)
                 out = self._place_neighbors(empty_q, empty_idx, empty_d, st, n_newton, compute_ift,
                                             return_diagnostics, chunk_size=chunk_size)
                 return {name: value.cpu().numpy() for name, value in out.items()}
@@ -2174,7 +2186,7 @@ class MERIDIAN:
                     from ._list_search import transfer_euclidean
                     return transfer_euclidean(rows, x_mean, x_scale, run_dev)
                 prepare = preprocess_transform if q_chunk >= M else normalize_rows_float32
-                return torch.as_tensor(prepare(rows, metric, x_mean, x_scale), device=run_dev, dtype=torch.float32)
+                return xp.as_tensor(prepare(rows, metric, x_mean, x_scale), device=run_dev, dtype=xp.float32)
 
             if q_chunk >= M:
                 X_q = query_block(X_src)
@@ -2203,18 +2215,20 @@ class MERIDIAN:
 
         try:
             return _run_on(dev)
-        except torch.cuda.OutOfMemoryError:
-            if dev.type != "cuda" or not getattr(self, "_every_row", False):
+        except RuntimeError as exc:
+            if not xp.allocation_error(exc) or dev.type != "cuda" or not getattr(self, "_every_row", False):
                 raise
             self._dev_cache = None
-            torch.cuda.empty_cache()
+            xp.cuda.empty_cache()
             warnings.warn(
                 "GPU ran out of memory while placing new rows against the every-row reference; "
                 "retrying on the CPU.",
                 RuntimeWarning,
                 stacklevel=2,
             )
-            return _run_on(torch.device("cpu"))
+            if xp.native():
+                raise xp.HostQuery
+            return _run_on(xp.device("cpu"))
 
     def _place_neighbors(self, X_q, q_idx, q_dists, st, n_newton, compute_ift,
                          diagnostics, chunk_size=65536, q_valid=None):
@@ -2234,6 +2248,7 @@ class MERIDIAN:
             landmarks=getattr(self, "_is_atlas", False),
         )
 
+    @xp.entry
     def partial_fit(
         self,
         X_new,
@@ -2276,7 +2291,9 @@ class MERIDIAN:
     def save(self, path: str) -> None:
         state = {k: v for k, v in self.__dict__.items() if k != "_dev_cache"}
         with open(path, "wb") as f:
-            pickle.dump(state, f)
+            # Protocol 5 writes contiguous NumPy storage directly. Earlier
+            # protocols materialize a second reference as a bytes object.
+            pickle.dump(state, f, protocol=5)
 
     @staticmethod
     def _migrate_state(raw: dict) -> dict:
@@ -2285,10 +2302,10 @@ class MERIDIAN:
             raw["_shift_ref_cache"] = raw.pop("_shift_ref")
         # Backward compatibility for v0.19/v0.20 every-row pickles storing "_ref_rows" instead of "_row_ref"
         if raw.get("_every_row") and "_row_ref" not in raw and "_ref_rows" in raw:
-            first = torch.as_tensor(raw.pop("_ref_rows"), dtype=torch.int64)
+            first = xp.as_tensor(raw.pop("_ref_rows"), dtype=xp.int64)
             emb = np.asarray(raw["embedding_"], dtype=np.float32)
-            at = torch.full((len(emb),), -1, dtype=torch.int64)
-            at[first] = torch.arange(len(first), dtype=torch.int64)
+            at = xp.full((len(emb),), -1, dtype=xp.int64)
+            at[first] = xp.arange(len(first), dtype=xp.int64)
             missing = (at < 0).nonzero().flatten().tolist()
             if missing:
                 y_ref = np.asarray(raw["_Y_ref"], dtype=np.float32)
@@ -2299,7 +2316,7 @@ class MERIDIAN:
                         at[i] = place[key]
                     else:
                         at[i] = int(np.argmin(np.sum((y_ref - emb[i]) ** 2, axis=1)))
-            raw["_row_ref"] = at.to(torch.int32)
+            raw["_row_ref"] = at.to(xp.int32)
         return raw
 
     def __setstate__(self, state: dict) -> None:
@@ -2315,9 +2332,9 @@ class MERIDIAN:
         obj._dev_cache = None
         return obj
 
-    def _rebuild_query_state(self, dev: torch.device) -> None:
+    def _rebuild_query_state(self, dev: xp.device) -> None:
         """Recompute novelty calibration for a model saved before v0.3."""
-        with torch.no_grad():
+        with xp.no_grad():
             self._ensure_ivf(dev)
             X = self._X_ref.to(dev)
             cells = None if self._ivf_centroids is None else self._ivf_centroids.to(dev)
@@ -2329,7 +2346,7 @@ class MERIDIAN:
                 routed = AtlasIndex(dict(X_ref=X, ivf_c=cells, ivf_a=cell_of, list_links=self._list_links.to(dev)),
                                     k + 1, self._n_probe_eff)
                 ids, dist = routed(X)
-                keep = ids != torch.arange(n, device=dev)[:, None]
+                keep = ids != xp.arange(n, device=dev)[:, None]
                 keep[:, -1] &= ~keep.all(1)
                 ids, dist = ids[keep].view(n, k), dist[keep].view(n, k)
             else:

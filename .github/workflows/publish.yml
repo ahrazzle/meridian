@@ -16,9 +16,11 @@ jobs:
           python-version: "3.12"
       - name: Build sdist and wheel
         run: |
-          python -m pip install --upgrade pip build twine
-          python -m build
-          twine check dist/*
+          python -m pip install --upgrade pip build twine numpy scipy nvidia-cuda-nvrtc-cu12==12.8.93 nvidia-cufft-cu12==11.3.3.83
+          python -W error -m build --sdist
+          python packaging/build_cuda.py
+          python -W error -m build --wheel
+          twine check --strict dist/*
       - uses: actions/upload-artifact@v4
         with:
           name: python-package-distributions

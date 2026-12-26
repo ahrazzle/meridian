@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import math
 
-import torch
+from . import _arrays as xp
 
 from ._moves import Moves
 from ._opt_cuda import _launch_ex, bary_moments_cuda, bary_reduce_cuda, bary_spread_cuda, patch_grad_2d_cuda
@@ -73,11 +73,27 @@ def kernel_sources(N: int, k: int) -> list[tuple[str, bool]]:
     sizes, columns, _ = _ranks.ladder(N, k, min(4 * k, N - 1))
     fast = [_repulsion_cuda._SRC, _graph_cuda._SRC, _far_links._SRC, _targets_cuda._SRC, _SRC,
             _opt_cuda._BARY_MOM_SRC, _opt_cuda._BARY_REDUCE_SRC, _opt_cuda._BARY_SPREAD_SRC, _opt_cuda._PATCH_GRAD_2D_SRC]
-    exact = [_graph_cuda._SEARCH, _far_links._SRC, _moves._SRC, _SELECT] + ([_ranks.source(sizes, columns), _map_tree.source(2)] if sizes else [])
+    exact = [_repulsion_cuda._BOUNDARY, _graph_cuda._SEARCH, _far_links._SRC, _moves._SRC, _SELECT] + ([_ranks.source(sizes, columns), _map_tree.source(2)] if sizes else [])
     return [(s, True) for s in fast] + [(s, False) for s in exact + _place.kernel_sources(N, min(k, N - 1))]
 
 
-@torch.no_grad()
+def _stress_update(z, WD, inverse, dest=None, *, cpu=False):
+    r = xp.cdist(z, z, compute_mode="donot_use_mm_for_euclid_dist") if cpu else xp.cdist(z, z)
+    B = -WD / r.clamp_min(1e-12)
+    B.fill_diagonal_(0.0)
+    B.diagonal().sub_(B.sum(1))
+    if cpu:
+        from ._cpu import mm_bt
+        bz = mm_bt(B, z.T.contiguous())
+        new = mm_bt(inverse, bz.T.contiguous())
+    else:
+        new = inverse @ (B @ z)
+    if dest is None:
+        return new
+    dest.copy_(new)
+
+
+@xp.no_grad()
 def stress_layout(D, mass, Z, charts=(), n_iter: int = 200):
     """Start layout of the patches: minimise sum_ij m_i m_j (1 - |z_i - z_j| / D_ij)^2 by majorisation, from Z.
 
@@ -91,34 +107,34 @@ def stress_layout(D, mass, Z, charts=(), n_iter: int = 200):
     like, (D, mass, Z) = Z, (t.double().to("cpu" if len(Z) <= 128 else Z.device) for t in (D, mass, Z))                  # small matrices take less time on the CPU
     is_cpu = (like.device.type == "cpu")
     if is_cpu:
-        from ._cpu import det_pinv_sym, det_sum, mm_bt
+        from ._cpu import det_pinv_sym, det_sum
     D = D.clamp_min(1e-6 * float(D.median()) + 1e-30)
     m = (mass / mass.sum()).clamp_min(1e-6)
     W = m[:, None] * m[None] / D.square()
     W.fill_diagonal_(0.0)
-    L_mat = torch.diag(W.sum(1)) - W
-    inverse = det_pinv_sym(L_mat, rcond=max(1e-12, len(L_mat) * 2.220446049250313e-16)) if is_cpu else torch.linalg.pinv(L_mat, hermitian=True)
+    L_mat = xp.diag(W.sum(1)) - W
+    inverse = det_pinv_sym(L_mat, rcond=max(1e-12, len(L_mat) * 2.220446049250313e-16)) if is_cpu else xp.linalg.pinv(L_mat, hermitian=True)
     WD, z = W * D, Z
-    noise = torch.randn(z.shape, generator=torch.Generator(device="cpu").manual_seed(0), dtype=torch.float64).to(z.device)
+    noise = xp.randn(z.shape, generator=xp.Generator(device="cpu").manual_seed(0), dtype=xp.float64).to(z.device)
     z = z + 1e-3 * z.square().sum(1).mean().sqrt() * noise                                       # separates patches that coincide in Z
-    r = torch.cdist(z, z, compute_mode="donot_use_mm_for_euclid_dist") if is_cpu else torch.cdist(z, z)
+    r = xp.cdist(z, z, compute_mode="donot_use_mm_for_euclid_dist") if is_cpu else xp.cdist(z, z)
     z = z * ((det_sum(WD * r) / det_sum(W * r.square()).clamp_min(1e-300)) if is_cpu else ((WD * r).sum() / (W * r.square()).sum().clamp_min(1e-300)))
     for of, chart in charts:
-        of, chart = torch.as_tensor(of, device=z.device).long(), torch.as_tensor(chart, device=z.device).double()
+        of, chart = xp.as_tensor(of, device=z.device).long(), xp.as_tensor(chart, device=z.device).double()
         w = m[of, None] / (det_sum(m[of]) if is_cpu else m[of].sum())
         here, chart = (w * z[of]).sum(0), chart - (w * chart).sum(0)
-        U, _, V = torch.linalg.svd((w * chart).T @ (z[of] - here))
+        U, _, V = xp.linalg.svd((w * chart).T @ (z[of] - here))
         z[of] = here + chart @ (U @ V)
+    reusable = xp.native() and z.is_cuda
+    if reusable:
+        from ._native.commands import emit
+        other = xp.empty_like(z)
     for i in range(n_iter):
-        r_cur = torch.cdist(z, z, compute_mode="donot_use_mm_for_euclid_dist") if is_cpu else torch.cdist(z, z)
-        B = -WD / r_cur.clamp_min(1e-12)
-        B.fill_diagonal_(0.0)
-        B.diagonal().sub_(B.sum(1))
-        if is_cpu:
-            bz = mm_bt(B, z.T.contiguous())
-            new = mm_bt(inverse, bz.T.contiguous())
+        if reusable:
+            emit(_stress_update, (z, WD, inverse, other))
+            new, other = other, z
         else:
-            new = inverse @ (B @ z)
+            new = _stress_update(z, WD, inverse, cpu=is_cpu)
         done = i % 10 == 9 and (float(det_sum((new - z).square()).sqrt() / det_sum(new.square()).sqrt().clamp_min(1e-300)) if is_cpu else float((new - z).norm() / new.norm().clamp_min(1e-300))) < 1e-3
         z = new
         if done:
@@ -133,14 +149,14 @@ def typical_group(levels, patch, n_patch: int) -> float:
     weights between 0 (no cut) and 1 (no link). What it leaves over belongs to the whole map.
     """
     N, dev = len(patch), patch.device
-    rows = torch.bincount(patch, minlength=n_patch).double()
-    rest, size = torch.ones(n_patch, device=dev, dtype=torch.float64), torch.zeros(n_patch, device=dev, dtype=torch.float64)
+    rows = xp.bincount(patch, minlength=n_patch).double()
+    rest, size = xp.ones(n_patch, device=dev, dtype=xp.float64), xp.zeros(n_patch, device=dev, dtype=xp.float64)
     for lv in levels[1:]:
         group = lv["cl"].long()
         on, group = group >= 0, group.clamp_min(0)
-        total = torch.zeros(int(lv["n_comp"]), device=dev, dtype=torch.float64)
+        total = xp.zeros(int(lv["n_comp"]), device=dev, dtype=xp.float64)
         weight = lv["comp_w"].double() / (total.index_add(0, group[on], rows[on]) / N).clamp_min(1e-30).sqrt().sqrt()  # without the size factor of the global-order term
-        w = torch.where(on, weight[group], torch.zeros_like(rest))
+        w = xp.where(on, weight[group], xp.zeros_like(rest))
         size += w * total.index_add(0, group, rows * (w > 0.0))[group]
         rest -= w
     return float((size + rest.clamp_min(0.0) * N).float()[patch].median())
@@ -153,9 +169,9 @@ def linked_reach(between, patch, Z) -> float:
     hardly any other is as near; where they do not, the start layout is wrong over long distances, and only a wide kernel can put it right.
     """
     Z = Z.double()
-    distance = torch.cdist(Z, Z)
+    distance = xp.cdist(Z, Z)
     order = distance.argsort(1)
-    within = torch.empty_like(distance).scatter_(1, order, torch.bincount(patch, minlength=len(Z)).double()[order].cumsum(1))
+    within = xp.empty_like(distance).scatter_(1, order, xp.bincount(patch, minlength=len(Z)).double()[order].cumsum(1))
     links = between.double().clone().fill_diagonal_(0.0)
     total = float(links.sum())
     return math.exp(float((links * within.clamp_min(1.0).log()).sum()) / total) if total > 0.0 else float(len(patch))
@@ -176,8 +192,8 @@ class GlobalOrder:
         self.w_row, self.w_patch = _W_GLOBAL * float(gamma), _W_PATCH * float(gamma)
         self.rows_per_patch = len(lm_idx) / M
         self.inv_mass = (1.0 / lm_mass.clamp_min(1e-8)).contiguous()
-        self.z, self.g_patch, self.v = torch.empty((M, 2), device=dev), torch.empty((M, 2), device=dev), torch.empty(M, device=dev)
-        self.moments, self.sums = torch.empty((M, 4), device=dev, dtype=torch.float64), torch.empty(3, device=dev, dtype=torch.float64)
+        self.z, self.g_patch, self.v = xp.empty((M, 2), device=dev), xp.empty((M, 2), device=dev), xp.empty(M, device=dev)
+        self.moments, self.sums = xp.empty((M, 4), device=dev, dtype=xp.float64), xp.empty(3, device=dev, dtype=xp.float64)
 
     def own(self, count: float) -> float:
         return count / (count + self.rows_per_patch)
@@ -192,7 +208,7 @@ class GlobalOrder:
         self.moments.zero_()                                                                      # that kernel takes at most 512 patches
         for a in range(0, len(Y), step):
             y = Y[a:a + step].double()
-            row = torch.cat([y, y.square().sum(1, keepdim=True), torch.ones_like(y[:, :1])], 1)
+            row = xp.cat([y, y.square().sum(1, keepdim=True), xp.ones_like(y[:, :1])], 1)
             for j in range(self.idx.shape[1]):
                 self.moments.index_add_(0, self.idx[a:a + step, j], row * self.B[a:a + step, j:j + 1])
         c = self.moments[:, :3] / self.moments[:, 3:].clamp_min(1e-12)
@@ -237,7 +253,13 @@ def _run(name, tensors, scalars, n):
         raise RuntimeError("CUDA kernel launch failed")
 
 
-@torch.no_grad()
+def _balance(y, rep, near, far, ordered, z, held, totals=None):
+    sums = xp.zeros(7, device=y.device, dtype=xp.float64)
+    _run(b"balance", (y, rep, near, far, ordered, sums), (len(y),), len(y))
+    return xp.cat([z, _typical(held)[None].double(), sums], out=totals)
+
+
+@xp.no_grad()
 def optimize_all_rows(Y, graph, links, *, widest, between, lm_idx, B_vals, lm_mass, targets, patch_terms, gamma, n_epochs, seed, grid_size=None, length=None):
     """Return the optimised (N, 2) map. Y: start map; graph: SharedNeighborGraph; links: FarLinks; widest: rows that the first kernel holds; between:
     sums of the affinities between patches; targets: PatchTargets or None; length: number of epochs of the whole run, instead of n_epochs for _STAGES
@@ -252,10 +274,10 @@ def optimize_all_rows(Y, graph, links, *, widest, between, lm_idx, B_vals, lm_ma
     order = GlobalOrder(targets, lm_idx, B_vals, lm_mass, patch_terms, gamma, projection) if targets is not None and gamma > 0.0 else None
     moves = Moves(graph, links, order, seed=seed)
     Y = Y - Y.mean(0, keepdim=True)
-    near, vel, gains, near_mass = torch.empty_like(Y), torch.zeros_like(Y), torch.ones_like(Y), (graph.row_mass() * N).clamp_min(1.0)
-    far, far_mass = (torch.empty_like(Y), torch.empty_like(near_mass)) if links.levels > 0 else (None, None)
-    slow, slowed = (torch.empty_like(Y), 1.0) if scales is not None else (None, 0.0)                # a force that is not renewed in every epoch, and by how much the map has shrunk it since
-    ordered, aged = (torch.empty_like(Y), 1.0) if order is not None else (None, 0.0)
+    near, vel, gains, near_mass = xp.empty_like(Y), xp.zeros_like(Y), xp.ones_like(Y), (graph.row_mass() * N).clamp_min(1.0)
+    far, far_mass = (xp.empty_like(Y), xp.empty_like(near_mass)) if links.levels > 0 else (None, None)
+    slow, slowed = (xp.empty_like(Y), 1.0) if scales is not None else (None, 0.0)                # a force that is not renewed in every epoch, and by how much the map has shrunk it since
+    ordered, aged = (xp.empty_like(Y), 1.0) if order is not None else (None, 0.0)
     lr = max(N / 12.0, 1.0)
     stable = N / (2.0 * lr)                                                              # largest stable step over lr, at attraction 1
 
@@ -292,9 +314,15 @@ def optimize_all_rows(Y, graph, links, *, widest, between, lm_idx, B_vals, lm_ma
         linked = sum(match) > 0.0
         if linked:
             links.attract(Y, match, far, far_mass)
-        sums = torch.zeros(7, device=dev, dtype=torch.float64)
-        _run(b"balance", (Y, rep, near, far if linked else None, ordered, sums), (N,), N)
-        Z, count, outward, pull, stretch, against, whole, x0, y0 = torch.cat([Z, _typical(push.held)[None].double(), sums]).tolist()        # the epoch waits for the device only here
+        args = Y, rep, near, far if linked else None, ordered, Z, push.held
+        if xp.native():
+            from ._native.commands import emit
+            totals = Z.new_empty(9)
+            emit(_balance, (*args, totals))
+        else:
+            totals = _balance(*args)
+        Z, count, outward, pull, stretch, against, whole, x0, y0 = totals.tolist()
+        del args, totals
         if not math.isfinite(Z + outward + pull):
             raise FloatingPointError("The map contains non-finite coordinates")
         count, outward = max(count, 1e-12), max(-outward, 1e-30)
