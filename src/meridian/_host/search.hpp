@@ -204,6 +204,85 @@ __attribute__((noinline)) inline void Panel::test(const float* xs,const float* n
         }
     }
 }
+// The kth score cannot exceed the maximum of the ceil(k/16)th
+// scores in the 16 lane columns: together these columns supply at least
+// k entries. Keep up to four per lane (one 64-key network). A short
+// column contributes +infinity, which admits every finite score.
+inline float ceiling(const float* scores,int n,int k) {
+    V a=val(INFINITY),b=a,c=a,d=a;
+    for(int j=0;j<n;j+=lanes) {
+        V v=_mm512_loadu_ps(scores+j);
+        V u=_mm512_max_ps(a,v);a=_mm512_min_ps(a,v);
+        v=_mm512_max_ps(b,u);b=_mm512_min_ps(b,u);
+        u=_mm512_max_ps(c,v);c=_mm512_min_ps(c,v);
+        d=_mm512_min_ps(d,u);
+    }
+    return _mm512_reduce_max_ps(k<=lanes?a:k<=2*lanes?b:k<=3*lanes?c:d);
+}
+
+// Preserve every boundary tie, then order by the full original score
+// and the row's position. Both signs of zero compare equal; retain the
+// original float for the selected output, including its zero sign.
+inline int bounded(const float* s,int n,float limit,places::Key* keys) {
+    int len=0;
+    for(int j=0;j<n;j+=lanes) {
+        V value=_mm512_loadu_ps(s+j);
+        auto mask=_mm512_cmp_ps_mask(value,val(limit),_CMP_LE_OQ);
+        if(!mask) continue;
+        auto id=_mm512_add_epi32(_mm512_set1_epi32(j),_mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15));
+        auto push=[&](__m256i x,__m256i y,int keep) __attribute__((always_inline)) {
+            auto u=_mm512_cvtepu32_epi64(x);
+            auto indices=_mm512_cvtepu32_epi64(y);
+            _mm512_mask_compressstoreu_epi64(keys+len,keep,_mm512_or_si512(_mm512_slli_epi64(u,32),indices));
+            len+=std::popcount(unsigned(keep));
+        };
+        auto bits=_mm512_castps_si512(value);
+        push(_mm512_castsi512_si256(bits),_mm512_castsi512_si256(id),mask&255);
+        push(_mm512_extracti64x4_epi64(bits,1),_mm512_extracti64x4_epi64(id,1),mask>>8);
+    }
+    return len;
+}
+
+
+// A complete empty prefix needs no insertion checks. Compute the exact
+// scores in the same order, then partition nonnegative (score,id) keys.
+__attribute__((noinline)) static void seed_prefix(const float* xs,const float* norms,const int* q,
+        int m,const float* bank,int n,int first,float* D,int* ids,int k,int d,
+        float* scores,places::Key* keys) {
+    const int pitch=ceil_div(n,lanes)*lanes;
+    for(int j=0;j<n;j+=lanes) {
+        const float* z=bank+I(j)*(d+1);
+        V sums[rows]{};
+        for(int t=0;t<d;t++) {
+            V y=_mm512_loadu_ps(z+t*lanes);
+            #pragma GCC unroll 8
+            for(int i=0;i<rows;i++) sums[i]=_mm512_fmadd_ps(y,val(xs[I(i)*d+t]),sums[i]);
+        }
+        V ynorm=_mm512_loadu_ps(z+d*lanes);
+        for(int i=0;i<m;i++) {
+            V raw=_mm512_fnmadd_ps(val(2),sums[i],val(norms[i])+ynorm);
+            _mm512_storeu_ps(scores+I(i)*pitch+j,raw);
+        }
+    }
+    float* tile=scores+I(rows)*pitch;
+    for(int i=0;i<m;i++) {
+        auto x=scores+I(i)*pitch;
+        int r=q[i];
+        for(int j=0;j<n;j+=lanes) {
+            V v=_mm512_loadu_ps(x+j);
+            auto ok=_mm512_mask_cmp_ps_mask(packet::prefix(n-j),v,val(INFINITY),_CMP_LT_OQ);
+            _mm512_storeu_ps(tile+j,_mm512_mask_max_ps(val(INFINITY),ok,v,V{}));
+        }
+        if(r>=first && r-first<n) tile[r-first]=INFINITY;
+        float limit=min(ceiling(tile,n,k),std::numeric_limits<float>::max());
+        int count=bounded(tile,n,limit,keys),used=min(k,count);
+        if(used) prefix64::top(keys,keys+pitch+64,count,used);
+        for(int j=0;j<used;j++) {
+            int id=int(U(keys[j]));
+            D[I(r)*k+j]=max(x[id],0.f); ids[I(r)*k+j]=first+id;
+        }
+    }
+}
 #pragma GCC pop_options
 } // namespace bytes
 #endif
@@ -211,6 +290,9 @@ __attribute__((noinline)) inline void Panel::test(const float* xs,const float* n
 struct Engine {
 #if MERIDIAN_PACKET
     std::unique_ptr<bytes::Panel> screen;
+    std::unique_ptr<float[]> tiles;
+    std::unique_ptr<places::Key[]> keys;
+    int pitch=0;
 #endif
 
     int d,k,capacity,workers;
@@ -231,6 +313,13 @@ struct Engine {
         if(d<=INT32_MAX/(255*bytes::max_code) && __builtin_cpu_supports("x86-64-v4") &&
                 __builtin_cpu_supports("avx512vnni")) {
             screen=std::make_unique<bytes::Panel>(d,capacity,workers);
+            // Fit the 8 score rows, one comparison row and both key
+            // buffers in another 8 MiB tile over all workers, plus padding.
+            pitch=lanes*min(capacity/lanes,int((1<<21)/(I(lanes)*(rows+1+4)*workers)));
+            if(k<=4*lanes && pitch) {
+                tiles=scratch<float>(workers,I(rows+1)*pitch);
+                keys=scratch<places::Key>(I(2)*workers,pitch+64);
+            }
         }
 #endif
     }
@@ -275,6 +364,18 @@ struct Engine {
                     if(screen) {
                         bool seed=true;
                         for(int j=0;j<used;j++) seed&=dist[I(q[r+j])*k+k-1]==INFINITY;
+                        // Only an empty prefix admits independent selection.
+                        // Preserve serial insertion for a partial list.
+                        if(seed && tiles && total<=pitch) {
+                            bool empty=true;
+                            for(int j=0;j<used;j++) empty&=dist[I(q[r+j])*k]==INFINITY;
+                            if(empty) {
+                                I t=omp_get_thread_num();
+                                bytes::seed_prefix(tmp,norm2,q+r,used,bank,total,first+int(start),dist,id,k,d,
+                                    tiles.get()+t*(rows+1)*pitch,keys.get()+2*t*(pitch+64));
+                                continue;
+                            }
+                        }
                         // With no incumbent there is no useful bound.
                         if(!seed) {
                             screen->test(tmp,norm2,q+r,used,bank,total,first+int(start),dist,id,k);

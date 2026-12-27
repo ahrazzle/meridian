@@ -277,7 +277,7 @@ def ivf_knn(
 
     with xp.no_grad():
         if use_cpu_ivf:
-            from ._cpu import ivf_knn as _cpu_ivf_knn
+            from ._spatial_cpu import ivf_knn as _cpu_ivf_knn
             return _cpu_ivf_knn(
                 X, centroids, assign, Q_t, k_eff, min(n_probe, len(centroids)),
                 exclude_self and not query_mode,
@@ -564,7 +564,7 @@ def _snn_cosine_overlap(
     N, k_all = int(knn_idx.shape[0]), int(knn_idx.shape[1])
     dev = knn_idx.device
     if dev.type == "cpu":
-        from ._cpu import snn_cosine_cpu
+        from ._spatial_cpu import snn_cosine_cpu
         return snn_cosine_cpu(knn_idx, p_mat, valid)
 
     p_clean = xp.where(valid, p_mat.float(), xp.zeros_like(p_mat, dtype=xp.float32)) if valid is not None else p_mat.float()
@@ -635,13 +635,33 @@ def calibrate_hybrid_affinities(
     perp = float(3 * kl) if perplexity is None else float(perplexity)
 
     with xp.no_grad():
+        # A complete shell on host fits the same calibrated geometry as
+        # the compact graph. The general path also supports invalid slots,
+        # arbitrary widths and other floating-point formats.
+        tiled = (dev.type == "cpu" and valid is None and knn_dists.dtype == np.float32
+                 and N > 0 and 0 < kl <= k_all <= xp.SEARCH_WIDTH
+                 and knn_dists.numpy().min() >= 0 and np.isfinite(knn_dists.numpy().max()))
+
+        def local(d):
+            if tiled:
+                from ._calibrate_cpu import solve_rows
+                return solve_rows(d, math.log2(max(kl, 2)), False)
+            return calibrate_local_affinities(d, valid=v_loc)[1:]
+
+        def gaussian(d, target):
+            if tiled:
+                from ._calibrate_cpu import solve_rows
+                h = math.log(max(min(target, k_all - 1), 1.0))
+                return solve_rows(d, h, True)
+            return _bisect_gaussian_shell(d, target, valid=valid)
+
         # 1. Raw local sigma_local on unscaled knn_dists[:, :kl] for OOD/transform calibration.
         v_loc = valid[:, :kl] if valid is not None else None
-        _, sigma_loc, p_loc_raw = calibrate_local_affinities(knn_dists[:, :kl], valid=v_loc)
+        sigma_loc, p_loc_raw = local(knn_dists[:, :kl])
 
         # 2. Scale-invariant SNN cosine rescaling: d_eff = d / clamp(S_ij, 1e-6)^0.25.
         if k_all >= 2 and N >= 2:
-            p_init = _bisect_gaussian_shell(knn_dists, perp_init, valid=valid)
+            p_init = gaussian(knn_dists, perp_init)
             S_ij = _snn_cosine_overlap(knn_idx, p_init, valid=valid)
             del p_init
             # Normalize per-row distances into [0, 1] before dividing by S_ij^0.25 so
@@ -654,11 +674,11 @@ def calibrate_hybrid_affinities(
             del S_ij, d_clean, dm_row, dm_safe, d_norm
             if valid is not None:
                 d_eff = xp.where(valid, d_eff, xp.zeros_like(d_eff))
-            _, _, p_loc_raw = calibrate_local_affinities(d_eff[:, :kl], valid=v_loc)
-            p_gauss = _bisect_gaussian_shell(d_eff, perp, valid=valid)
+            _, p_loc_raw = local(d_eff[:, :kl])
+            p_gauss = gaussian(d_eff, perp)
             del d_eff
         else:
-            p_gauss = _bisect_gaussian_shell(knn_dists, perp, valid=valid)
+            p_gauss = gaussian(knn_dists, perp)
 
         p_loc = p_loc_raw / p_loc_raw.sum(dim=1, keepdim=True).clamp_min(1e-12)
         p_gauss.mul_(1.0 - mix)
@@ -833,7 +853,7 @@ def robust_quantile_bounds(Y: xp.Tensor, q: float = 0.001) -> tuple[xp.Tensor, x
             from ._cpu import mesh_limits
             lim = mesh_limits(Y, q=q)
             return lim[0], lim[1]
-        from ._cpu import mesh_limits_3d
+        from ._spatial_cpu import mesh_limits_3d
         lim = mesh_limits_3d(Y, q=q)
         return lim[0], lim[1]
     rank = q * (N - 1)

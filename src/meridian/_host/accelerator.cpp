@@ -4,6 +4,7 @@
 #include "linear.hpp"
 #include "proposals.hpp"
 #include "query.hpp"
+#include "locate.hpp"
 #include "metric.hpp"
 #include "direct.hpp"
 #include "field.hpp"
@@ -18,6 +19,12 @@
 #include "search.hpp"
 #include "places.hpp"
 #include "rows.hpp"
+#include "spatial.hpp"
+#include "volume.hpp"
+#include "local.hpp"
+#include "charts.hpp"
+#include "contrast.hpp"
+#include "paths.hpp"
 
 namespace meridian {
 struct Released {
@@ -41,7 +48,14 @@ static bool execute(Name name, const Call& args) {
     if (direct::execute(name, args)) return true;
     if (metric::execute(name, args)) return true;
     if (query::execute(name, args)) return true;
+    if (locate::execute(name, args)) return true;
     if (proposals::execute(name, args)) return true;
+    if (spatial::execute(name, args)) return true;
+    if (volume::execute(name, args)) return true;
+    if (local::execute(name, args)) return true;
+    if (charts::execute(name, args)) return true;
+    if (contrast::execute(name, args)) return true;
+    if (paths::execute(name, args)) return true;
     return linear(name, args);
 }
 

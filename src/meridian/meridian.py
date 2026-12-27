@@ -330,12 +330,12 @@ def _run_optimization(
     attraction = None
     landmarks = None
     if dev.type == "cpu" and out_dim in (2, 3):
-        from ._cpu import Attraction, Landmarks, jacobs_step_cpu, lmc_grad_bal_cpu, lmc_pop_grad_cpu
+        from ._spatial_cpu import Attraction, Landmarks, jacobs_step_cpu, lmc_grad_bal_cpu, lmc_pop_grad_cpu
         if edge_src.numel() > 0:
             attraction = Attraction(N, edge_src, edge_dst, edge_w)
         landmarks = Landmarks(lm_idx, B_vals, lm_mass)
     elif dev.type == "cpu":
-        from ._cpu import jacobs_step_cpu, lmc_grad_bal_cpu, lmc_pop_grad_cpu
+        from ._spatial_cpu import jacobs_step_cpu, lmc_grad_bal_cpu, lmc_pop_grad_cpu
 
     cuda_att = None
     grad_att_buf = None
@@ -1432,7 +1432,7 @@ class MERIDIAN:
             else:
                 knn_idx_loc = knn_idx[:, :k_eff] if all_rows else knn_idx[:, :k_eff].contiguous()
                 knn_dists_loc = knn_dists[:, :k_eff] if all_rows else knn_dists[:, :k_eff].contiguous()
-            self._ref_ht_weights = None if atlas else np.ones(N, dtype=np.float64)
+            self._ref_ht_weights = None if (atlas or all_rows) else np.ones(N, dtype=np.float64)
             if atlas:
                 from ._atlas import fit_atlas_sinkhorn_dual, fit_atlas_sinkhorn_gamma
                 self._sinkhorn_dual = fit_atlas_sinkhorn_dual(
@@ -1463,6 +1463,10 @@ class MERIDIAN:
                 else:
                     graph = SharedNeighborGraph(knn_idx, knn_dists, k_eff, reuse_distances=True)
                     del knn_dists, graph.sigma
+            else:
+                # Only the local prefix is used for the remaining geometry
+                # and query diagnostics. It already owns its storage.
+                del knn_idx, knn_dists
 
             # 2. Unified density-tempered macro patches across CPU and GPU (closes backend centroid gap!)
             macro_centroids, macro_assign, _ = density_tempered_seeding(
@@ -1639,6 +1643,17 @@ class MERIDIAN:
                 between = graph.patch_weights(lm_idx[:, 0], M_macro, keep=True)
                 if is_cuda:
                     del knn_idx
+                else:
+                    # The last read of the directed graph was patch_weights.
+                    # Finalize both adjacencies before allocating targets, so
+                    # their temporary arrays never overlap the target table.
+                    graph.symmetrise()
+                    graph.p = None
+                    graph.compact_host()
+                    mask = graph.host_mask
+                    if links.levels:
+                        links._reverse()
+                        links.compact()
                 levels = spectral_component_partition(None, None, None, lm_idx, N, M_macro, k_knn=k_eff, out_dim=out_dim, patch_w=between)
                 # A group is torn under a kernel wider than itself: the first kernel stays one level of links, a factor 4, below the typical one. The patches of a
                 # finished map keep their arrangement.
@@ -1852,13 +1867,6 @@ class MERIDIAN:
                     rebuild = not is_sp and not is_backed_x
                     aside = [None if rebuild else X_t, row_of, copy_of]
                     del X_t, row_list, macro_assign, pop_state
-                    graph.symmetrise()
-                    graph.p = None
-                    graph.compact_host()
-                    mask = graph.host_mask
-                    if links.levels:
-                        links._reverse()
-                        links.compact()
                     Y = optimize_all_rows(Y, graph, links, **how)
                     del how, graph, links
                     # Decode only the requested ranks after releasing all

@@ -204,9 +204,26 @@ template<bool charged> static void own_part(const Call& a) {
     for(I r=0;r<n;r+=64) internal<charged>(int(r),int(min(I(n),r+64)),y,q,first,last,charge,output,weighted,width);
 }
 
+
+// Union in the same input order as the serial path-halving traversal.
+// Minimum roots let the final pass consume parents in increasing order.
+static void sparse_components(const Call& a) {
+    int n=a[2].rows();
+    I count=a[0].count();
+    auto u=a[0].read<I>(count),v=a[1].read<I>(count);
+    auto roots=a[2].write<int>(n);
+    std::iota(roots,roots+n,0);
+    for(I i=0;i<count;i++) {
+        require(0<=u[i] && u[i]<n && 0<=v[i] && v[i]<n);
+        unite(roots,int(u[i]),int(v[i]));
+    }
+    for(int i=0;i<n;i++) roots[i]=roots[roots[i]];
+}
+
 static bool execute(Name name,const Call& a) {
     if(name=="mutual") mutual(a);
     else if(name=="roots") roots(a);
+    else if(name=="sparse_components") sparse_components(a);
     else if(name=="join") join(a);
     else if(name=="flatten") flatten(a);
     else if(name=="link_change") {

@@ -290,8 +290,6 @@ class Mesh:
         self._space(self.start + (count + slot) * m * (n + (_PACKET if packet else 1)))
         if packet:
             return self._apply(rho, kernel, second, workers, slot)
-        from ._cpu import _compute
-        from ._host.portable import _filter, _transpose
 
         # At most 16 MiB per transform strip, independent of map size.
         width = min(n + 1, max(1, (1 << 21) // (2 * m)))
@@ -305,14 +303,18 @@ class Mesh:
             fields[0][a:b] = fft.rfft(rho[a:b], n=2 * n, workers=threads)
         for a, b, threads in _bands(n + 1, width, workers):
             x = strips[0][:b-a]
-            _compute(_transpose, fields[0][:, a:b], x[:, :m])
+            x[:, :m] = fields[0][:, a:b].T
             x[:, m:] = 0
             f = fft.fft(x, overwrite_x=True, workers=threads)
             for j in range(count - 1, -1, -1):
                 y = strips[j][:b-a] if j else f
-                _compute(_filter, f, (second if j else kernel)[a:b], y)
+                # The quarter spectrum is even: frequencies m through
+                # 2m-1 receive coefficients m through 1 in reverse.
+                weights = (second if j else kernel)[a:b]
+                np.multiply(f[:, :m], weights[:, :m], out=y[:, :m])
+                np.multiply(f[:, m:], weights[:, :0:-1], out=y[:, m:])
                 z = fft.ifft(y, overwrite_x=True, workers=threads)
-                _compute(_transpose, z[:, :m], fields[j][:, a:b])
+                fields[j][:, a:b] = z[:, :m].T
         for field in fields:
             grid = self.real(field)
             for a, b, threads in bands:

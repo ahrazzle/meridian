@@ -223,6 +223,12 @@ def _distortion(x, y, state, input_scale, map_scale, *, distances=False):
         from ._native.products import distortion
         return distortion(x, y, state, sx, sy, from_dist=distances)
 
+    if not y.is_cuda:
+        from ._host.locate import distortion
+        value = distortion(x, y, state, sx, sy, distances)
+        if value is not None:
+            return value
+
     def pairs(a, b):
         if a.numel() == 0:
             return xp.empty((len(a), len(b)), device=a.device, dtype=xp.float64)

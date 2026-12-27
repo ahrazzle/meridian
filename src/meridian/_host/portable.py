@@ -1,4 +1,4 @@
-"""JIT kernels for the portable CPU mesh and patch targets."""
+"""JIT kernels for portable CPU patch targets."""
 from __future__ import annotations
 
 import math
@@ -101,24 +101,3 @@ def _pack(a, row, first, member, base, low, width, code):
         for t in range(first[c], first[c + 1]):
             x = (a[i, member[t]] - low[c]) / width[c]
             code[at + (t - first[c]) * stride] = np.uint8(min(max(np.rint(x), F(0)), F(255)))
-
-
-@njit(cache=True, parallel=True, nogil=True)
-def _transpose(a, b):
-    # The short side of each tile is four 64-byte cache lines.
-    n, m = a.shape
-    for q in prange((m + 31) // 32):
-        for i in range(n):
-            for j in range(32 * q, min(m, 32 * q + 32)):
-                b[j, i] = a[i, j]
-
-
-@njit(cache=True, parallel=True, nogil=True)
-def _filter(x, weights, y):
-    # Even in both directions: weights contains frequencies 0..G;
-    # frequency G+r has the same weight as frequency G-r.
-    n = x.shape[1] // 2
-    for i in prange(len(x)):
-        for j in range(n):
-            y[i, j] = x[i, j] * weights[i, j]
-            y[i, 2 * n - 1 - j] = x[i, 2 * n - 1 - j] * weights[i, j + 1]

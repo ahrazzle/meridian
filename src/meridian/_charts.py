@@ -282,7 +282,7 @@ def _solve(x, y, k, steps, w_iso=None):
             if optimize_cuda_nd(z, idx, weights, s_vec, w_iso=w_vec):
                 return z + center
     if not y.is_cuda and z.dtype == xp.float32:
-        from ._cpu import optimize_cpu_charts
+        from ._spatial_cpu import optimize_cpu_charts
         return optimize_cpu_charts(z, idx, weights, s_vec, w_iso=w_vec) + center
     return _optimize(z, idx, weights, s_vec, w_iso=w_vec) + center
 

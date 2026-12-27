@@ -156,27 +156,6 @@ struct Plan{
     void inverse(Z* x) const {for(auto s=stages.rbegin();s!=stages.rend();++s)s->apply<true>(x,n);}
 };
 
-inline void forward_r(const Plan& plan,Z *raw, Z *out){
-    const int n=plan.n;
-    plan.from_real(raw);
-    for(int j=0;j<=n/2;j++){
-        Z a=raw[plan.pos[j]],b=conj(raw[plan.pos[j? n-j:0]]);
-        Z e=(a+b)*.5f,o=by_i(b-a)*.5f,t=o*plan.w[j];
-        out[j]=e+t;out[n-j]=conj(e-t);
-    }
-    std::memset(out+n+1,0,(B-1)*sizeof(Z));
-}
-inline void inverse_r(const Plan& plan,const Z *in,Z *raw){
-    const int n=plan.n;
-    for(int j=0;j<=n/2;j++){
-        Z a=in[j],b=conj(in[n-j]);
-        Z e=a+b,o=by_i((a-b)*conj(plan.w[j]));
-        raw[plan.pos[j]]=e+o;
-        raw[plan.pos[j? n-j:0]]=conj(e-o);
-    }
-    plan.to_real(raw);
-}
-
 inline void input(const float* start,int n,Z *raw){
     const int pitch=n;
     for(int j=0;j<n;j+=B){
@@ -196,26 +175,54 @@ inline void output(float* start,int n,const Z *raw){
     }
 }
 
-inline void rows_to_freq(const Plan& plan,float *p,int i,Z *raw){
-    input(p+I(i)*plan.n,plan.n,raw);
-    forward_r(plan,raw,reinterpret_cast<Z*>(p+I(i)*2*(plan.n+B)));
-}
-inline void freq_to_rows(const Plan& plan,float *p,int i,Z *raw){
-    inverse_r(plan,reinterpret_cast<const Z*>(p+I(i)*2*(plan.n+B)),raw);
-    output(p+I(i)*plan.n,plan.n,raw);
-}
-inline void get_vertical(float *data,int m,int n,int j,Z *out){
-    for(int i=0;i<m;i+=B){
-        std::memcpy(out+i,data+2*((n+B)*I(i)+B*I(j)),B*sizeof(Z));
-        turn(out+i);
+// Put the low frequencies of each packet in its own source interval,
+// high frequencies at the same offset in a second plane. A packet
+// therefore cannot overwrite another packet's unread input or output.
+struct Plane {
+    int m,n;
+    Z *low(float* p,int i) const { return reinterpret_cast<Z*>(p+I(i)*n); }
+    Z *high(float* p,int i) const { return reinterpret_cast<Z*>(p+I(m)*n+I(i)*(n+2*B)); }
+    void rows_to_freq(const Plan& plan,float *p,int i,Z *raw) const {
+        input(p+I(i)*n,n,raw);
+        plan.from_real(raw);
+        Z *lo=low(p,i),*hi=high(p,i);
+        for(int j=0;j<=n/2;j++) {
+            Z a=raw[plan.pos[j]],b=conj(raw[plan.pos[j? n-j:0]]);
+            Z e=(a+b)*.5f,o=by_i(b-a)*.5f,t=o*plan.w[j];
+            if(j<n/2) lo[j]=e+t;
+            hi[n/2-j]=conj(e-t);
+        }
+        std::memset(hi+n/2+1,0,(B-1)*sizeof(Z));
     }
-}
-inline void put_vertical(float *data,int m,int n,int j,Z *src){
-    for(int i=0;i<m;i+=B){
-        turn(src+i);
-        std::memcpy(data+2*((n+B)*I(i)+B*I(j)),src+i,B*sizeof(Z));
+    void freq_to_rows(const Plan& plan,float *p,int i,Z *raw) const {
+        Z *lo=low(p,i),*hi=high(p,i);
+        for(int j=0;j<=n/2;j++) {
+            Z a=j<n/2?lo[j]:hi[0],b=conj(hi[n/2-j]);
+            Z e=a+b,o=by_i((a-b)*conj(plan.w[j]));
+            raw[plan.pos[j]]=e+o;
+            raw[plan.pos[j? n-j:0]]=conj(e-o);
+        }
+        plan.to_real(raw);
+        output(p+I(i)*n,n,raw);
     }
-}
+    template<bool write> void transfer(float* data,int j,Z *local) const {
+        for(int i=0;i<m;i+=B) {
+            Z* t=local+i;
+            if constexpr(write) turn(t);
+            auto copy=[](Z* area,Z* buf,int count){
+                if constexpr(write)std::memcpy(area,buf,count*sizeof(Z));
+                else std::memcpy(buf,area,count*sizeof(Z));
+            };
+            if(j+B<=n/2)copy(low(data,i)+j,t,B);
+            else if(j>=n/2)copy(high(data,i)+(j-n/2),t,B);
+            else {
+                int len=n/2-j;
+                copy(low(data,i)+j,t,len);copy(high(data,i),t+len,B-len);
+            }
+            if constexpr(!write) turn(t);
+        }
+    }
+};
 
 struct Volume {
     int m,n;
@@ -253,7 +260,7 @@ struct Volume {
     }
     template<int fields> void column(int j,float* data[],const float* weights[],Z* scratch)const {
         Z *even=scratch,*odd=even+m;
-        get_vertical(data[0],m,n,j,even);
+        Plane{m,n}.transfer<false>(data[0],j,even);
         for(int i=0;i<m;i++)odd[i]=even[i]*y.w[i];
         y.forward(even);y.forward(odd);
         // Consume the original columns last, in place. One extra pair
@@ -268,35 +275,22 @@ struct Volume {
             }
             y.inverse(a);y.inverse(b);
             for(int i=0;i<m;i++)a[i]=a[i]+b[i]*conj(y.w[i]);
-            put_vertical(data[f],m,n,j,a);
+            Plane{m,n}.transfer<true>(data[f],j,a);
         }
     }
     template<int fields> void apply(float* data[],const float* weights[],int threads) const {
         int chunk=std::max((2*fields)*m,n);
         auto tmp=scratch<Z>(threads,chunk);
-        // The initial image is dense m*n. A group of B real rows at i
-        // expands into B complex rows at 2*i*(n+B). In this band the
-        // output starts at or beyond the end of all unread input. The
-        // final packet reads its entire input before overwriting it.
-        vector<int> bands{m};
-        while(bands.back()>B) bands.push_back(ceil_div(bands.back(),2*B)*B);
-        bands.push_back(0);
         #pragma omp parallel num_threads(threads)
         {
             Z* buf=tmp.get()+I(omp_get_thread_num())*chunk;
-            for(size_t j=1;j<bands.size();j++) {
-                int lo=bands[j],hi=bands[j-1];
-                #pragma omp for schedule(static)
-                for(int i=lo;i<hi;i+=B) rows_to_freq(x,data[0],i,buf);
-            }
+            #pragma omp for schedule(static)
+            for(int i=0;i<m;i+=B) Plane{m,n}.rows_to_freq(x,data[0],i,buf);
             #pragma omp for schedule(static)
             for(int j=0;j<=n;j+=B) column<fields>(j,data,weights,buf);
-            for(size_t j=bands.size()-1;j>0;j--) {
-                int lo=bands[j],hi=bands[j-1];
-                #pragma omp for schedule(static)
-                for(int i=lo;i<hi;i+=B) {
-                    for(int p=0;p<fields;p++) freq_to_rows(x,data[p],i,buf);
-                }
+            #pragma omp for schedule(static)
+            for(int i=0;i<m;i+=B) {
+                for(int p=0;p<fields;p++) Plane{m,n}.freq_to_rows(x,data[p],i,buf);
             }
         }
     }

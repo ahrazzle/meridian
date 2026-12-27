@@ -201,9 +201,12 @@ def _two_largest(A: xp.Tensor) -> tuple[xp.Tensor, xp.Tensor]:
         H = (V.transpose(1, 2) @ AV).cpu()
         if A.device.type == "cpu" and not xp.native():
             from ._host.ops import det_eigvalsh_batch
-            top = det_eigvalsh_batch(0.5 * (H + H.transpose(1, 2)))[:, -2:].clamp_min(0.0)
+            # Both host eigenvalue kernels symmetrize directly into their
+            # per-worker workspaces; a second batch-sized copy is redundant.
+            top = det_eigvalsh_batch(H)[:, -2:].clamp_min(0.0)
         else:
             top = xp.linalg.eigvalsh(0.5 * (H + H.transpose(1, 2)))[:, -2:].clamp_min(0.0)
+        del H
         if last is not None and float((top - last).abs().max()) < tolerance:
             break
     return top.to(A.device), trace
@@ -423,7 +426,9 @@ def _batched_centroid_thickness(C_t: xp.Tensor, ii: np.ndarray, sub: csr_matrix,
             M_sym = xp.bmm(P, P.transpose(1, 2))
         else:
             M_sym = xp.bmm(P.transpose(1, 2), P)
+        del P
         vals[b0:b1] = _outside_plane(M_sym)
+        del M_sym
     return float(np.median(vals))
 
 
@@ -646,12 +651,20 @@ def compute_developable_macro_metric(
         sv = mu_v[same_p]
         if len(su) == 0:
             return _ret_amb0()
-        if xp.native():
-            _uf_roots = None
-        else:
-            from ._components import _uf_roots
-        if _uf_roots is not None:
-            lab_pt = _uf_roots(N_pts, np.ascontiguousarray(su, dtype=np.int64), np.ascontiguousarray(sv, dtype=np.int64))
+        from . import _host
+        u = np.ascontiguousarray(su, dtype=np.int64)
+        v = np.ascontiguousarray(sv, dtype=np.int64)
+        lab_pt = None
+        if not xp.native():
+            if _host.available():
+                labels = np.empty(N_pts, dtype=np.int32)
+                if _host.invoke("sparse_components", (u, v, labels)):
+                    lab_pt = labels
+            if lab_pt is None:
+                from ._components import _uf_roots
+                if _uf_roots is not None:
+                    lab_pt = _uf_roots(N_pts, u, v)
+        if lab_pt is not None:
             nc_pt = N_pts
         else:
             from scipy.sparse import csr_matrix
@@ -731,6 +744,10 @@ def compute_developable_macro_metric(
         w_full = mass_pt.to(X.device, dtype=xp.float64) if mass_pt is not None else None
         su_t = xp.zeros((M, D_x), device=X.device, dtype=xp.float64) if w_full is not None else None
         step = max(1, (budget if budget > 0 else 4 * 1024 * 1024) // max(D_x * 16, 1))
+        if X.device.type == "cpu":
+            # Stream at most one MiB of each double operand through the
+            # ordered row sums. A later tile always resumes the previous sum.
+            step = min(step, max(1, (1 << 17) // max(D_x, 1)))
         for s0 in range(0, int(vp_idx_t.numel()), step):
             idx_c = vp_idx_t[s0:s0 + step]
             asg_c = asg_t[s0:s0 + step]
@@ -740,6 +757,7 @@ def compute_developable_macro_metric(
                 C_t.index_add_(0, asg_c, xc * w_full.index_select(0, idx_c).unsqueeze(1))
             else:
                 C_t.index_add_(0, asg_c, xc)
+            del xc
         m_t = xp.as_tensor(m, device=X.device, dtype=xp.float64).unsqueeze(1)
         mu_t = (C_t / m_t).to(dev)
         mu_unw = (su_t / xp.as_tensor(np.maximum(cnt_sub, 1.0), device=X.device, dtype=xp.float64).unsqueeze(1)) if su_t is not None else mu_t.to(X.device)

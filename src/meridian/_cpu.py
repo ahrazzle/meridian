@@ -5,21 +5,24 @@ for a symmetric graph: both directed edges are already in the input. Numba
 caches machine code on the first call, as in umap-learn.
 """
 from __future__ import annotations
-import contextlib
 import threading
 
 import numba as _numba
 import math
 import numpy as np
 from numba import get_num_threads, njit, prange, set_num_threads
-from scipy.sparse import csr_matrix
 from . import _arrays as xp
 from ._host.ops import (
     addmm_bt, det_eigh, det_eigvalsh_batch, det_mean, det_pinv_sym, det_solve,
     det_std, det_sum, draw_centers, mm_bt, patch_weights, row_weight, transpose,
 )
 
-from .primitives import far_norm_threshold
+# Older callers import these Python entry points from here. Keep the
+# kernels below independent of the compiled dispatcher.
+from ._spatial_cpu import (
+    Attraction, Landmarks, Mesh3D, ivf_knn, jacobs_step_cpu, lmc_grad_bal_cpu,
+    lmc_pop_grad_cpu, mesh_limits_3d, optimize_cpu_charts, snn_cosine_cpu,
+)
 
 _NB_VER = tuple(int(p) for p in _numba.__version__.split(".")[:2] if p.isdigit())
 if _NB_VER < (0, 61):
@@ -279,54 +282,6 @@ def _scan_lists(x, order, offsets, q, probes, k, exclude_self, far_thresh):
     return idx, dist
 
 
-def ivf_knn(x, centers, assignment, q, k, n_probe, exclude_self):
-    """Contiguous inverted lists, searched per query rather than per center."""
-    if k <= 0 or n_probe <= 0:
-        raise ValueError('k and n_probe must be positive')
-    # At k^2 >= N a dense scan is cheaper than neighbor-of-neighbor search.
-    n_probe = len(centers) if exclude_self and k*k >= len(x) else min(n_probe, len(centers))
-    lists, rows = assignment.numpy(), x.numpy()
-    counts = np.bincount(lists, minlength=len(centers))
-    if (lists[1:] >= lists[:-1]).all():                                          # the rows lie list by list already
-        order, by_list = np.arange(len(lists)), np.ascontiguousarray(rows)
-    else:
-        order = np.argsort(lists, kind='stable')
-        by_list = np.ascontiguousarray(rows[order])
-    offsets = np.r_[0, np.cumsum(counts)]
-    probes = xp.empty((len(q), n_probe), dtype=xp.long)
-    norms = centers.square().sum(1)
-    far_thresh = 0.0 if exclude_self else far_norm_threshold(q.dtype)
-    for start in range(0, len(q), 4096):
-        sl = slice(start, start + 4096)
-        qb = q[sl]
-        if not exclude_self:
-            far_mask = ~(xp.linalg.vector_norm(qb, dim=1) <= far_thresh)
-            if bool(far_mask.any().item()):
-                near_ids = xp.nonzero(~far_mask, as_tuple=False).squeeze(1)
-                if near_ids.numel() > 0:
-                    d2_n = addmm_bt(norms, qb[near_ids], centers, alpha=-2.0)
-                    probes[start + near_ids] = d2_n.topk(n_probe, largest=False, sorted=False).indices
-                far_ids = xp.nonzero(far_mask, as_tuple=False).squeeze(1)
-                qf = qb[far_ids]
-                # Scale-normalized ranking omits ||q||^2 and stays finite for any finite float32 query.
-                q_len = xp.linalg.vector_norm(qf.double(), dim=1).clamp_min(1.0)
-                inv_s = (1.0 / q_len).to(qf.dtype)
-                qf_s = (qf.double() / q_len[:, None]).to(qf.dtype)
-                sf = mm_bt(qf_s, centers)
-                sf.mul_(-2.0)
-                sf.addcmul_(inv_s[:, None], norms.unsqueeze(0))
-                probes[start + far_ids] = sf.topk(n_probe, largest=False, sorted=False).indices
-                continue
-        # The query norm is common to every center and cancels in the ranking.
-        d2 = addmm_bt(norms, qb, centers, alpha=-2.0)
-        probes[sl] = d2.topk(n_probe, largest=False, sorted=False).indices
-    idx, dist = _compute(_scan_lists, by_list, order,
-                         offsets, np.ascontiguousarray(q.numpy()), probes.numpy(), k, exclude_self, far_thresh)
-    if exclude_self and n_probe < len(centers):
-        idx, dist = _compute(_refine, np.ascontiguousarray(x.numpy()), idx)
-    return xp.from_numpy(idx), xp.from_numpy(dist)
-
-
 @njit(cache=True, parallel=True)
 def _attraction(y, offsets, indices, weights, c_tail):
     """Same Cauchy and pseudo-Huber force as the tensor implementation."""
@@ -402,28 +357,6 @@ def _attraction_and_cauchy_p3m_3d(y, offsets, indices, weights, att_scale, c_tai
         p3m[i, 0], p3m[i, 1], p3m[i, 2] = rx * rep_scale, ry * rep_scale, rz * rep_scale
     return att, p3m
 
-
-class Attraction:
-    """Convert a fixed graph only once; coordinates change each epoch."""
-    def __init__(self, n, src, dst, weight):
-        graph = csr_matrix((weight.numpy(), (src.numpy(), dst.numpy())), shape=(n, n))
-        self.arrays = graph.indptr, graph.indices, graph.data
-
-    def __call__(self, y, scale, c_tail: float = 0.01):
-        fn = _attraction if y.shape[1] == 2 else _attraction_3d
-        return xp.from_numpy(_compute(fn, y.numpy(), *self.arrays, np.float32(c_tail))).mul_(scale)
-
-    def with_cauchy_p3m_3d(self, y, att_scale, c_tail, rep_scale, h):
-        att, p3m = _compute(
-            _attraction_and_cauchy_p3m_3d,
-            y.numpy(),
-            *self.arrays,
-            np.float32(att_scale),
-            np.float32(c_tail),
-            np.float32(rep_scale),
-            np.float32(h * h),
-        )
-        return xp.from_numpy(att), xp.from_numpy(p3m)
 
 @njit(cache=True, parallel=True, fastmath=_DISTANCE_FLAGS)
 def _refine(x, graph):
@@ -516,21 +449,6 @@ def _spread_landmarks_3d(g, indices, weights):
             w0 += g[j, 2] * wt
         out[i, 0], out[i, 1], out[i, 2] = u, v, w0
     return out
-
-
-class Landmarks:
-    """The fixed sparse map between landmarks and particles, in both directions."""
-    def __init__(self, indices, weights, mass):
-        self.args = indices.numpy(), weights.numpy()
-        self.mass = mass.numpy()
-
-    def reduce(self, y):
-        fn = _reduce_landmarks if y.shape[1] == 2 else _reduce_landmarks_3d
-        return xp.from_numpy(fn(y.numpy(), *self.args, self.mass))
-
-    def spread(self, g):
-        fn = _spread_landmarks if g.shape[1] == 2 else _spread_landmarks_3d
-        return xp.from_numpy(_compute(fn, g.numpy(), *self.args))
 
 
 @njit(cache=True, parallel=True)
@@ -744,10 +662,6 @@ def _mesh_limits_3d(y, q):
     return limits
 
 
-def mesh_limits_3d(y, q: float = 0.0005):
-    return xp.from_numpy(_compute(_mesh_limits_3d, y.numpy(), float(q)))
-
-
 @njit(inline='always')
 def _weights_3d(point, origin, inv_h, size):
     one, zero = np.float32(1), np.float32(0)
@@ -901,94 +815,6 @@ def _multiply_axis_and_energy_3d(density, potential, force, axis, spec_out):
         if axis == 0:
             energy[i] = tot
     return energy
-
-
-_MESH3D_TLS = threading.local()
-
-
-def _mesh3d_buffers(g: int):
-    """Thread-local reusable 3D FFT buffers to avoid repeated OS mmap/page-fault overhead."""
-    cache = getattr(_MESH3D_TLS, "buf", None)
-    if cache is not None and cache[0] == g:
-        return cache[1]
-    g2 = 2 * g
-    buf = (
-        xp.empty((g2, g2, g2), dtype=xp.float32),        # pad
-        xp.empty((g2, g2, g + 1), dtype=xp.complex64),   # density
-        np.empty((g2, g2, g + 1), dtype=np.complex64),         # spec
-        np.empty((3, g, g, g), dtype=np.float32),              # fx, fy, fz
-    )
-    _MESH3D_TLS.buf = (g, buf)
-    return buf
-
-
-class Mesh3D:
-    """Compiled 3D particle-mesh repulsion using octant DCT-I/DST-I, Parseval, MKL forward & pruned inverse 3D FFTs."""
-    def __init__(self, y, origin, inv_h, size, mass, drop_outside: bool = False):
-        if mass is None:
-            mass = y.new_ones(len(y))
-        self.points = y.numpy(), origin.numpy(), np.float32(inv_h), mass.numpy()
-        self.size = int(size)
-        self.grid = np.zeros((size, size, size), dtype=np.float32)
-        _mass_grid_3d(*self.points, self.grid, bool(drop_outside))
-
-    def repulsion(self, h, core, beta, box_cache=None):
-        from scipy import fft
-
-        g = self.size
-        g2 = 2 * g
-        workers = min(xp.get_num_threads(), get_num_threads())
-
-        # Octant kernel transforms (1/8 volume of full padded 3D grid), cached across non-refresh epochs
-        ckey3 = (g, float(h), bool(core))
-        cached3 = None if box_cache is None else box_cache.get("_cpu_ker3")
-        if cached3 is not None and cached3[0] == ckey3:
-            potential, force = cached3[1], cached3[2]
-        else:
-            potential, force = _compute(_kernel_octant_3d, g, np.float32(h), core)
-            potential = fft.dctn(potential, type=1, workers=workers, overwrite_x=True)
-            force = fft.dct(force, type=1, axis=2, workers=workers, overwrite_x=True)
-            force = fft.dct(force, type=1, axis=1, workers=workers, overwrite_x=True)
-            force = fft.dst(force, type=1, axis=0, workers=workers, overwrite_x=True)
-            if box_cache is not None:
-                box_cache["_cpu_ker3"] = (ckey3, potential, force)
-
-        pad_t, dens_t, spec_np, f_xyz = _mesh3d_buffers(g)
-        pad_t.zero_()
-        pad_t[:g, :g, :g].copy_(xp.from_numpy(self.grid))
-        dens_np = np.ascontiguousarray(fft.rfftn(pad_t.numpy(), workers=1))
-
-        y_np, orig_np, inv_h_f, m_np = self.points
-        top = float(g) - 1.0001
-        ux = (y_np[:, 0] - orig_np[0]) * float(inv_h_f)
-        uy = (y_np[:, 1] - orig_np[1]) * float(inv_h_f)
-        uz = (y_np[:, 2] - orig_np[2]) * float(inv_h_f)
-        ok = (ux >= 0.0) & (ux <= top) & (uy >= 0.0) & (uy <= top) & (uz >= 0.0) & (uz <= top)
-        fx64 = ux[ok].astype(np.float64) - np.floor(ux[ok].astype(np.float64))
-        fy64 = uy[ok].astype(np.float64) - np.floor(uy[ok].astype(np.float64))
-        fz64 = uz[ok].astype(np.float64) - np.floor(uz[ok].astype(np.float64))
-        px = 2.0 * fx64 * (1.0 - fx64); py = 2.0 * fy64 * (1.0 - fy64); pz = 2.0 * fz64 * (1.0 - fz64)
-        e0 = (1.0 - px) * (1.0 - py) * (1.0 - pz)
-        e1 = px * (1.0 - py) * (1.0 - pz) + (1.0 - px) * py * (1.0 - pz) + (1.0 - px) * (1.0 - py) * pz
-        e2 = px * py * (1.0 - pz) + px * (1.0 - py) * pz + (1.0 - px) * py * pz
-        e3 = px * py * pz
-        h2_f = float(h) * float(h)
-        q_ii = e0 + e1 / (1.0 + h2_f) + e2 / (1.0 + 2.0 * h2_f) + e3 / (1.0 + 3.0 * h2_f)
-        z_self3 = float(np.sum((m_np[ok].astype(np.float64) ** 2) * q_ii))
-
-        total = 1e-12
-        for ax in (0, 1, 2):
-            energy = _compute(_multiply_axis_and_energy_3d, dens_np, potential, force, ax, spec_np)
-            if ax == 0:
-                total = max(float(np.sum(np.asarray(energy), dtype=np.float64)) / float(g2 * g2 * g2) - z_self3, 1e-12)
-            # Preserve complete column packets in both complex sweeps.
-            threads = math.gcd(workers, g // 16) if g % 16 == 0 else 1
-            a = fft.ifft(spec_np, axis=0, workers=threads, overwrite_x=True)[:g]
-            b = fft.ifft(a, axis=1, workers=threads, overwrite_x=True)[:, :g]
-            f_xyz[ax] = fft.irfft(b, n=g2, axis=2, workers=workers, overwrite_x=True)[:, :, :g]
-
-        f_pts = _compute(_field_at_points_3d, *self.points, f_xyz[0], f_xyz[1], f_xyz[2])
-        return xp.from_numpy(f_pts).mul_(-4.0 * beta / total), total
 
 
 @njit(inline='always')
@@ -1456,28 +1282,6 @@ def _chart_cpu_nd(y, idx, wts, steps_arr, w_iso_arr):
                 y[g, i, d] = z[i, d] * h + ctr[d]
 
 
-def optimize_cpu_charts(y, idx, weights, steps, w_iso=0.0):
-    """Compiled Numba local chart refinement for 2D, 3D, and general d-D on CPU."""
-    arr = y.contiguous().numpy()
-    G = arr.shape[0]
-    if isinstance(w_iso, xp.Tensor):
-        w_arr = w_iso.detach().cpu().to(xp.float32).clamp(0.0, 1.0).contiguous().numpy()
-    elif isinstance(w_iso, np.ndarray):
-        w_arr = np.clip(w_iso.astype(np.float32, copy=False), 0.0, 1.0)
-    else:
-        w_arr = np.full(G, max(0.0, min(1.0, float(w_iso))), dtype=np.float32)
-    if isinstance(steps, xp.Tensor):
-        s_arr = steps.detach().cpu().to(xp.int32).contiguous().numpy()
-    elif isinstance(steps, np.ndarray):
-        s_arr = steps.astype(np.int32, copy=False)
-    else:
-        s_arr = np.full(G, int(steps), dtype=np.int32)
-    dim = arr.shape[2]
-    fn = _chart_cpu_2d if dim == 2 else (_chart_cpu_3d if dim == 3 else _chart_cpu_nd)
-    _compute(fn, arr, idx.numpy(), weights.numpy(), s_arr, w_arr)
-    return xp.from_numpy(arr)
-
-
 @njit(cache=True, parallel=True)
 def _jacobs_step_cpu(y, vel, gains, grad, lr, mom):
     n = y.size
@@ -1500,10 +1304,6 @@ def _jacobs_step_cpu(y, vel, gains, grad, lr, mom):
         gf[i] = gn
         vf[i] = vn
         yf[i] += vn
-
-
-def jacobs_step_cpu(y, vel, gains, grad, lr: float, mom: float):
-    _compute(_jacobs_step_cpu, y.numpy(), vel.numpy(), gains.numpy(), grad.numpy(), float(lr), float(mom))
 
 
 @njit(cache=True, parallel=True, fastmath={'contract'})
@@ -1553,13 +1353,6 @@ def _lmc_grad_bal_cpu(y, y_lm, b_tgt, w_row, has_w):
             for c in range(d):
                 out[i, c] += wp * (y[i, c] - y_lm[m, c])
     return out
-
-
-def lmc_grad_bal_cpu(y, y_lm, b_tgt, w_row=None):
-    """Balanced landmark-correlation gradient; callers passing w_row must ensure sum(w_row) == N and weight-centered b_tgt."""
-    has_w = 1 if w_row is not None else 0
-    w_arr = w_row.contiguous().numpy() if w_row is not None else np.empty(1, dtype=np.float32)
-    return xp.from_numpy(_compute(_lmc_grad_bal_cpu, y.numpy(), y_lm.numpy(), b_tgt.numpy(), w_arr, has_w))
 
 
 @njit(cache=True, parallel=True, fastmath={'contract'})
@@ -1759,25 +1552,6 @@ def _lmc_pop_grad_cpu(y, z, tv_ex, q_lm, b_tgt, p_row, cp, c_off, c_cols, n_comp
     return out
 
 
-def lmc_pop_grad_cpu(y, z, tv_ex, q_lm, b_tgt, p_row, comp_pt=None, comp_lm=None, n_comp: int = 1, comp_off=None, comp_cols=None, b2: float = 1.0):
-    """Frozen one-ended whole-patch correlation gradient on CPU (row-major (N, L) b_tgt)."""
-    has_comp = 1 if (comp_pt is not None and comp_lm is not None) else 0
-    if has_comp and int(n_comp) <= 0:
-        return xp.zeros_like(y)
-    if has_comp and (comp_off is None or comp_cols is None):
-        cl_np = comp_lm.contiguous().numpy(); nc_i = int(n_comp)
-        bks = [np.flatnonzero(cl_np == ci).astype(np.int32) for ci in range(nc_i)]
-        offs = np.zeros((nc_i + 1,), dtype=np.int32)
-        for ci, bk in enumerate(bks): offs[ci + 1] = offs[ci] + len(bk)
-        co_a = offs; cc_a = np.concatenate(bks) if offs[-1] > 0 else np.zeros((0,), dtype=np.int32)
-    else:
-        co_a = comp_off.contiguous().numpy() if has_comp else np.zeros(1, dtype=np.int32)
-        cc_a = comp_cols.contiguous().numpy() if has_comp else np.zeros(1, dtype=np.int32)
-    cp_a = comp_pt.contiguous().numpy() if has_comp else np.zeros(1, dtype=np.int32)
-    fn = _lmc_pop_grad_2d_cpu if int(y.shape[1]) == 2 else _lmc_pop_grad_cpu
-    return xp.from_numpy(_compute(fn, y.contiguous().numpy(), z.contiguous().numpy(), tv_ex.contiguous().numpy(), q_lm.contiguous().numpy(), b_tgt.contiguous().numpy(), p_row.contiguous().numpy(), cp_a, co_a, cc_a, int(max(n_comp, 1)), has_comp, float(b2)))
-
-
 @njit(parallel=True, fastmath=False, cache=True)
 def _snn_cosine_cpu_kernel(nb_s, pw_s, knn_idx, valid_i8, n_nodes):
     """Exact two-pointer cosine overlap S_ij on sorted neighbor rows (CPU parallel)."""
@@ -1810,30 +1584,6 @@ def _snn_cosine_cpu_kernel(nb_s, pw_s, knn_idx, valid_i8, n_nodes):
                     b += 1
             out[i, c] = np.float32(acc)
     return out
-
-
-def snn_cosine_cpu(knn_idx_t, p_mat_t, valid_t=None):
-    """CPU fast path for exact SNN cosine overlap S_ij (matches GPU searchsorted < 1e-6)."""
-    n, k = int(knn_idx_t.shape[0]), int(knn_idx_t.shape[1])
-    p_np = p_mat_t.detach().to(xp.float32).contiguous().numpy()
-    if valid_t is not None:
-        v_np = valid_t.detach().to(xp.bool).contiguous().numpy()
-        p_np = np.where(v_np, p_np, np.float32(0.0))
-        idx_raw = knn_idx_t.detach().to(xp.int64).contiguous().numpy()
-        idx_safe = np.where(v_np & (idx_raw >= 0) & (idx_raw < n), idx_raw, n)
-        valid_i8 = v_np.astype(np.int8)
-    else:
-        idx_raw = knn_idx_t.detach().to(xp.int64).contiguous().numpy()
-        idx_safe = np.where((idx_raw >= 0) & (idx_raw < n), idx_raw, n)
-        valid_i8 = np.ones((n, k), dtype=np.int8)
-    norms = np.sqrt(np.maximum((p_np.astype(np.float64) ** 2).sum(axis=1, keepdims=True), 1e-24)).astype(np.float32)
-    p_un = (p_np / norms).astype(np.float32)
-    ord_s = np.argsort(idx_safe, axis=1)
-    rows = np.arange(n)[:, None]
-    nb_s = np.ascontiguousarray(idx_safe[rows, ord_s], dtype=np.int64)
-    pw_s = np.ascontiguousarray(p_un[rows, ord_s], dtype=np.float32)
-    S_np = _snn_cosine_cpu_kernel(nb_s, pw_s, np.ascontiguousarray(idx_raw, dtype=np.int64), valid_i8, n)
-    return xp.from_numpy(S_np).to(dtype=p_mat_t.dtype)
 
 
 @njit(cache=True, parallel=True, fastmath={'contract'})

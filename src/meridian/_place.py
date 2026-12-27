@@ -342,11 +342,22 @@ class FinishedMap:
             else:
                 reach_s = reach[s]
             weight = self._weights(out[s], ids_s)
-            _run(b"chart", rows, dim, (products(x, X, ids_s, weight, reach_s, a), weight, reach_s, near[s], Y, ids_s, origin[s], copy[s], out[s], None if slope is None else slope[s]), (len(weight), rows, dim))
+            args = weight, reach_s, near[s], Y, ids_s, origin[s], copy[s], out[s], None if slope is None else slope[s]
+            shape = len(weight), rows, dim
+            if not Y.is_cuda:
+                from . import _host
+                if _host.run("place_chart", (x, *args, X), (*shape, a)):
+                    continue
+            _run(b"chart", rows, dim, (products(x, X, ids_s, weight, reach_s, a), *args), shape)
         return out, slope
 
     def _weights(self, place: xp.Tensor, ids: xp.Tensor) -> xp.Tensor:
         """How much every one of these rows, nearest first, counts in the chart at `place`, 1 in all; all alike if they are at the same distance."""
+        if not place.is_cuda:
+            from ._host.locate import chart_weights
+            result = chart_weights(self.Y, place, ids)
+            if result is not None:
+                return result
         rows = ids.shape[1]
         if (place.is_cuda and xp.native() and place.shape[1] == 2
                 and rows <= 32 and place.dtype == self.Y.dtype == xp.float32):

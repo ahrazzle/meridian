@@ -348,9 +348,43 @@ def normalize_chunk_torch(
 # Precomputed sparse CSR / dense distance graph support
 # ---------------------------------------------------------------------------
 
-def _run_numba(kernel, *args):
+# Treat the same effectively zero radius and cumulative probability as
+# the original sparse seeder, independently of which executor is loaded.
+_SEED_ZERO = 1e-15
+_SEED_MASS = 1e-30
+
+
+def _extract_csr_topk(indptr, indices, data, k, exclude_diag):
+    from . import _host
+    if _host.available():
+        shape = (len(indptr) - 1, k)
+        output = np.empty(shape, np.int64), np.empty(shape, np.float64), np.empty(shape, bool)
+        if _host.invoke("sparse_neighbors", (indptr, indices, data, *output), (exclude_diag,)):
+            return output
+    from ._sparse_graph import _extract_csr_topk as extract
+    return extract(indptr, indices, data, k, exclude_diag)
+
+
+def _seed_graph_landmarks(indptr, indices, data, labels, count, n_macro, alpha, order, uniforms):
+    from . import _host
+    if _host.available():
+        out = np.empty(n_macro, np.int64)
+        args = indptr, indices, data, labels, order, uniforms, out
+        if _host.invoke("graph_landmarks", args, (count, alpha, _SEED_ZERO, _SEED_MASS)):
+            return out
+    from ._sparse_graph import _seed_graph_landmarks as choose
+    return choose(indptr, indices, data, labels, count, n_macro, alpha, order, uniforms)
+
+
+def _distances_from(indptr, indices, data, sources):
+    from . import _host
+    if _host.available():
+        out = np.empty((len(sources), len(indptr) - 1), dtype=np.float32)
+        if _host.invoke("source_distances", (indptr, indices, data, sources, out)):
+            return out
     from ._cpu import _compute
-    return _compute(kernel, *args)
+    from ._sparse_graph import _parallel_dijkstra_chunk
+    return _compute(_parallel_dijkstra_chunk, indptr, indices, data, sources)
 
 
 def _build_sym_distance_csr(G_csr: sparse.csr_matrix) -> sparse.csr_matrix:
@@ -420,7 +454,6 @@ def parse_precomputed_fit(
         row_nnz = np.diff(G.indptr)
         max_deg = int(row_nnz.max()) if len(row_nnz) else 0
         k_eff = min(k_req, max(1, max_deg))
-        from ._sparse_graph import _extract_csr_topk
         knn_idx_np, knn_dists_np, knn_valid_np = _extract_csr_topk(
             G.indptr.astype(np.int64, copy=False),
             G.indices.astype(np.int64, copy=False),
@@ -507,7 +540,6 @@ def parse_precomputed_fit(
         # Stable sort so nodes from larger components appear first
         seed_order = perm[np.argsort(-comp_sizes[comp_labels[perm]], kind="stable")]
         uniforms = rng.random(M_macro * 2 + 16, dtype=np.float64)
-        from ._sparse_graph import _seed_graph_landmarks, _parallel_dijkstra_chunk
         landmarks = _seed_graph_landmarks(
             G_sym.indptr.astype(np.int64, copy=False),
             G_sym.indices.astype(np.int64, copy=False),
@@ -533,7 +565,7 @@ def parse_precomputed_fit(
         data64 = G_sym.data.astype(np.float64, copy=False)
         for start in range(0, M_macro, chunk_m):
             stop = min(start + chunk_m, M_macro)
-            d_chunk = _run_numba(_parallel_dijkstra_chunk, indptr64, indices64, data64, landmarks[start:stop])
+            d_chunk = _distances_from(indptr64, indices64, data64, landmarks[start:stop])
             D_macro_np[start:stop, :] = d_chunk[:, landmarks]
             # Merge chunk (c, N) into top-k_soft per node
             c_len = stop - start
@@ -652,7 +684,6 @@ def parse_precomputed_query(
                 raise ValueError("Input sparse query distance matrix contains NaN or Inf values.")
             if float(G.data.min()) < -1e-7:
                 raise ValueError("Input sparse query distance matrix contains negative distances.")
-        from ._sparse_graph import _extract_csr_topk
         q_idx_np, q_dists_np, q_valid_np = _extract_csr_topk(
             G.indptr.astype(np.int64, copy=False),
             G.indices.astype(np.int64, copy=False),

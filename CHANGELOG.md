@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.27.0 — 2026-12-27
+
+### Added & Improved
+- **Compiled C++20/OpenMP 3-D CPU spatial runtime (`src/meridian/_host/spatial.hpp`, `volume.hpp`, `charts.hpp`, `contrast.hpp`, `local.hpp`, `paths.hpp`, `_spatial_cpu.py`):** Compiles every remaining 3-D CPU operator (3-D attraction/P3M correction, CIC trilinear deposit/diagonal self-energy, 3-D PocketFFT team-split repulsion, 5-moment landmark contrast, local neighborhood visits, and sparse shortest-path/component kernels) with exact `float32`/`float64` accumulation order and zero Numba/LLVM/PyTorch imports on compiled CPU paths.
+- **Worker-streamed host charts & fused query diagnostics (`_host/query.hpp`, `locate.hpp`, `locate.py`, `_place.py`, `ood.py`, `_calibrate_cpu.py`, `_host/fourier.hpp`, `ranks.hpp`, `search.hpp`, `direct.hpp`, `moves.hpp`):**
+  - Streams each query's lower-triangular chart features in per-worker scratch memory (eliminating `M × k × (k + 1)` batch product cubes) and tiles float32 affinity calibration per worker with 8-byte aligned `float64` views.
+  - Fuses host offer verification, chart weights, pairwise distances, ratios, and diagnostic reductions with exact pairwise summation order, plus split-plane FFT storage and compact rank tie-packing.
+- **Early CPU `all_rows` graph finalization & defensive bounds (`meridian.py`, `spatial.hpp`, `query.hpp`, `ranks.hpp`):**
+  - Finalizes CPU `all_rows` graph symmetrization and compaction before allocating `PatchTargets` while keeping `v0.26.0`'s deferred CUDA `Reference` lifecycle untouched.
+  - Adds explicit index-bounds `require()` validation in `spatial.hpp` and `query.hpp`, bounds `ranks.hpp` tail prefetch by `min(ahead, count)`, and preserves lazy `scipy.sparse` fallback imports in `geodesic.py`.
+- **Matched 8-core CPU AB/BA benchmarks (`AMD EPYC 9B14`, 0.26.0 → 0.27.0, bit-exact SHA-256 parity vs. 0.26.0 across all embeddings, queries, and diagnostics; T = 1/4/8 verified on 800×16 2-D/3-D and 60k KMNIST 2-D, T = 4/8 on 60k 3-D):**
+  - 60k × 50 KMNIST 3-D: first fit 98.18 → **36.71 s** (**2.67×** mean; cold AB 115.09 → **36.80 s**, **3.13×**), repeat fit 80.50 → **36.59 s** (**2.20×**), 10k `transform()` 0.169 → **0.151 s** (1.12×), 10k 6-diagnostic query 0.561 → **0.161 s** (**3.48×**), peak RAM 1,166.6 → **655.6 MiB** (**1.78×** lower).
+  - 60k × 50 KMNIST 2-D: fit 5.48 → **5.00 s** (1.10×), 10k `transform()` 0.310 → **0.154 s** (**2.02×**), 10k 6-diagnostic query 0.690 → **0.166 s** (**4.15×**), peak RAM 329.7 → **228.8 MiB** (**1.44×** lower).
+  - 220k × 50 Clustered 2-D: fit 20.89 → **18.30 s** (1.14×), 10k `transform()` 0.329 → **0.191 s** (**1.72×**), 10k 6-diagnostic query 0.706 → **0.177 s** (**3.98×**), peak RAM 532.5 → **494.6 MiB** (1.08×).
+  - 584,944 × 30 Open Human Lung 2-D: fit 47.15 → **44.41 s** (1.06×), 10k `transform()` 0.369 → **0.267 s** (**1.38×**), 10k 6-diagnostic query 0.545 → **0.181 s** (**3.01×**), peak RAM 1,060.0 → **1,006.8 MiB** (1.05×).
+
+### Verification & Trade-offs
+- **GPU non-regression (NVIDIA L4, zero `libtorch`/`libnvrtc`/`libcublas`):** 10k warm fit 0.401 → **0.370 s**, 1st/2nd transform 16.5 → 19.2 ms / 7.65 → **7.54 ms** (Total 523.7 → 524.2 MiB, same 232 MiB VRAM); 2k × 4,096 warm fit 0.307 → 0.312 s (Total 632.1 → 632.5 MiB, same 304 MiB VRAM); 250k/250k Gaussian Total 2,239.2 → **2,190.4 MiB** (pf 4.749 → **4.505 s**, fit 4.206 → 4.275 s within 1.6% noise, 0/0 duplicates, 0.0 drift).
+- **Suites, sanitizers & nulls:** `test_cuda_epochs.py`, `test_native_arrays.py`, `test_host_locate.py`, `test_spatial_host.py`, and `test_streamed_rows.py` pass 92/92 on L4 (zero `torch`/NVRTC); clean-venv `sdist[dev]` zero-`torch` `pytest -q tests` passes 73/73 (`compiled[dev]` passes 127/127); `numba==0.60.0` AVX-512 passes 86/86; `ASan + UBSan + -ftrivial-auto-var-init=pattern -Wall -Wextra` builds with 0 warnings and passes 86/86 host tests; `abi3audit --strict`, `twine check --strict`, 0 unguarded wide SIMD instructions via `objdump -d -C`, exact 0.0 `T=1/4/8` determinism, five-class null suite passes on CPU (compiled & portable) and CUDA (0 false unrolls), and open non-derived constants remain 9 (`docs/design-constants.md`).
+
 ## 0.26.0 — 2026-12-27
 
 ### Added & Improved
@@ -20,7 +40,7 @@
 
 ### Trade-offs & Verification
 - **Honest trade-offs:** L4 `10k` frozen `partial_fit(1k)` runs slower (0.187 → 0.467 s) due to single-batch chart setup, H100 `davie2018_drosophila_brain57k` is flat (1.013 → 1.019 s), H100 Brain and 14.27M Atlas resident staging uses +378/+1,830 MiB more VRAM while saving 526/10,013 MiB Host RAM (net -148/-8,183 MiB Total saved), and Open-20 R@1/R@15/Centroid Sp shift by ≤0.00022 within GPU atomic jitter.
-- **Verification:** All 44/44 L4 GPU test files pass with 0 failures (`test_cuda_epochs.py` 11/11 in 2.1 s zero-torch/zero-NVRTC); clean-venv `sdist[dev]` zero-`torch` `pytest -q tests` passes 73/73 (134 GPU/torch skipped, 0 failed); `numba==0.60.0` AVX-512 `test_host_arrays.py` passes 61/61; exact 0.0 `T=1/4/8` CPU determinism and bit-exact 8-core CPU `10k` parity vs. 0.25.0 verified; `abi3audit --strict`, `twine check --strict`, 8-arch cubin build (56.8 s), unmodified Locked Tier-1 Foundry (`--full` on CPU and CUDA: 7.88 s!), all 5 mandatory null classes (0 false unrolls), and open non-derived constants unchanged at 9 (`docs/design-constants.md`).
+- **Verification:** All 44/44 L4 GPU test files pass with 0 failures (`test_cuda_epochs.py` 11/11 in 2.1 s zero-torch/zero-NVRTC); clean-venv `sdist[dev]` zero-`torch` `pytest -q tests` passes 73/73 (134 GPU/torch skipped, 0 failed); `numba==0.60.0` AVX-512 `test_host_arrays.py` passes 61/61; exact 0.0 `T=1/4/8` CPU determinism and bit-exact 8-core CPU `10k` parity vs. 0.25.0 verified; `abi3audit --strict`, `twine check --strict`, 8-arch cubin build (56.8 s), five-class null verification suite (CPU and CUDA: 7.88 s), all 5 mandatory null classes (0 false unrolls), and open non-derived constants unchanged at 9 (`docs/design-constants.md`).
 
 ## 0.25.0 — 2026-12-26
 

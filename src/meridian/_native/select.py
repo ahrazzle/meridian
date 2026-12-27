@@ -51,15 +51,19 @@ def _ordered(x, dim, desc, keep=None, values=True, top=None, stable=True):
     if not x.is_cuda:
         from .. import _arrays as xp
         a = t.buffer
-        if (not desc and top is not None and a.ndim == 2 and a.dtype == np.float32
+        if (not desc and top is not None and a.dtype == np.float32
                 and keep < width and a.flags.c_contiguous and not xp.native()):
             from .. import _host
             v = np.empty(shape, np.float32)
             ids = np.empty(shape, np.int64)
-            if not _host.invoke("ordered_prefix", (a, v, ids)):
+            # The stable prefix is local to a row, including across a
+            # batch of charts. The contiguous views only change shape;
+            # do not sort or retain the discarded columns.
+            buffers = a.reshape(rows, width), v.reshape(rows, keep), ids.reshape(rows, keep)
+            if not _host.invoke("ordered_prefix", buffers):
                 from .._cpu import _compute
                 from .._kernels_cpu import ordered_prefix
-                _compute(ordered_prefix, a, v, ids)
+                _compute(ordered_prefix, *buffers)
             return Result(x.host(v).transpose(dim, -1), x.host(ids).transpose(dim, -1))
         if desc:
             if a.dtype.kind == "f":

@@ -354,7 +354,7 @@ def _fft_cauchy_repulsion_3d_impl(
                 box_cache.pop("_cpu_ker3", None)
 
         if dev.type == "cpu" and Y.dtype == xp.float32:
-            from ._cpu import Mesh3D
+            from ._spatial_cpu import Mesh3D
             mesh_cpu = Mesh3D(Y, origin, inv_h, G, mass_pt, drop_outside=True)
             grad_rep, Z_part = mesh_cpu.repulsion(h, core, beta_rep, box_cache=box_cache)
             return grad_rep, Z_part, h, None

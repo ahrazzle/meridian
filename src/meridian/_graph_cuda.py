@@ -465,15 +465,17 @@ class ListSearch:
         low, offer = xp.full((M, wide), float("inf")), xp.full((M, wide), -1, dtype=xp.int32)
         self.merge(Q, tab, low, offer, first_id=M)                                       # above the numbers of the queries: the kernel skips a row with the query's own
         ids, unsure = xp.empty((M, k), dtype=xp.int64), xp.empty(M, dtype=xp.bool)
-        step = max(1, (1 << 22) // (max(wide, tab.shape[1]) * D))
-        for a in range(0, M, step):
-            some = slice(a, a + step)
-            q, i = Q[some, None].double(), (offer[some].long() - M).sort(dim=1).values
-            d, at = (self.X[i.clamp_min(0)] - q).square_().sum(2).masked_fill_(i < 0, float("inf")).sort(dim=1, stable=True)
-            ids[some] = xp.where(d[:, :k] < float("inf"), i.gather(1, at[:, :k]), -1)
-            b2 = (self.centers[tab[some].long()] - q).square_().sum(2).amax(1)
-            last = low[some, -1].double()                                                # every row that is not offered is at least as far, in single precision
-            unsure[some] = (last < float("inf")) & ~(last - 4.0 * g / (1.0 - g) * xp.maximum(last, 4.0 * b2) > d[:, k - 1])
+        from ._host.locate import verify_offers
+        if not verify_offers(self.X, Q, self.centers, tab, low, offer, ids, unsure, 4.0 * g / (1.0 - g)):
+            step = max(1, (1 << 22) // (max(wide, tab.shape[1]) * D))
+            for a in range(0, M, step):
+                some = slice(a, a + step)
+                q, i = Q[some, None].double(), (offer[some].long() - M).sort(dim=1).values
+                d, at = (self.X[i.clamp_min(0)] - q).square_().sum(2).masked_fill_(i < 0, float("inf")).sort(dim=1, stable=True)
+                ids[some] = xp.where(d[:, :k] < float("inf"), i.gather(1, at[:, :k]), -1)
+                b2 = (self.centers[tab[some].long()] - q).square_().sum(2).amax(1)
+                last = low[some, -1].double()                                                # every row that is not offered is at least as far, in single precision
+                unsure[some] = (last < float("inf")) & ~(last - 4.0 * g / (1.0 - g) * xp.maximum(last, 4.0 * b2) > d[:, k - 1])
         again = unsure.nonzero().flatten()
         if len(again):
             from . import _host
@@ -643,7 +645,9 @@ class SharedNeighborGraph:
             self.p, self.sigma = affinities(idx, dist, kl, step, reuse_distances)
             return
         from ._calibrate_cpu import affinities
-        self.p, self.sigma = affinities(idx, dist, kl, step)
+        # The all-rows fit discards both the distance matrix and its
+        # per-row scale; that scale does not enter the affinity codes.
+        self.p, self.sigma = affinities(idx, dist, kl, step, keep_scale=not reuse_distances)
 
     @classmethod
     @xp.no_grad()

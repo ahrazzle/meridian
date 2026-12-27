@@ -2,6 +2,7 @@
 // and the two small regularized chart solves. Each worker owns whole rows.
 #pragma once
 #include "array.hpp"
+#include <optional>
 namespace meridian::query {
 
 static double squared(const float* x,const float* y,int d) {
@@ -52,40 +53,40 @@ static void distances(const Call& a) {
     }
 }
 
-static void products(const Call& a) {
-    int m=a.n(0),n=a.n(1),k=a.n(2),first=a.n(3),d=a.n(4);
-    require(a.n(5)==0 && a.n(6)==d && m<=a[0].rows()-first && k<INT32_MAX);
-    auto x=a[0].mat<float>(a[0].rows(),d),y=a[1].mat<float>(n,d);
-    auto ids=a[2].mat<I>(m,k);auto weight=a[3].mat<float>(m,k);
-    auto scale=a[4].read<float>(m);I pitch=I(k)*(k+1);
-    auto out=a[5].write<float>(product(pitch,m));
-    // Keep one query and its neighbours in a feature tile, as in the
-    // portable executor. The final row holds the common subtraction.
-    constexpr int width=256;
-    I work=I(k+1)*width;
-    auto tile=scratch<float>(a.threads,work);
-    #pragma omp parallel for num_threads(a.threads) schedule(static)
-    for(int i=0;i<m;i++) {
-        auto u=tile.get()+I(omp_get_thread_num())*work;
-        auto block=out+I(i)*pitch;
-        float factor=2.f/scale[i];
+// A tile contains one query, its neighbours, and the shift to the
+// weighted origin. The same sequence of products is used for a table
+// requested separately and for a chart solved on the same worker.
+struct Features {
+    static constexpr int width=256;
+    const float *q,*x;
+    int n,d,first;
+    Features(const Buffer& queries,const Buffer& sources,int offset,int m):
+        q(queries.mat<float>(queries.rows(),queries.cols())),
+        x(sources.mat<float>(sources.rows(),queries.cols())),
+        n(sources.rows()),d(queries.cols()),first(offset){
+        require(m<=queries.rows()-first);
+    }
+    void form(int i,int k,const I* ids,const float* weight,float scale,float* block,float* u)const {
+        I pitch=I(k)*(k+1);
+        float factor=2.f/scale;
+        auto query=q+I(first+i)*d;
         std::fill_n(block,pitch,0.f);
         for(I b=0;b<d;b+=width) {
             int size=int(min(d-b,I(width)));
             auto shift=u+I(k)*width;
             std::fill_n(shift,size,0.f);
             for(int j=0;j<k;j++) {
-                I slot=I(i)*k+j,p=ids[slot];
-                auto src=(p<n?y+p*d:x+(p-n)*d)+b;
-                auto v=u+I(j)*width;float w=weight[slot];
+                I p=ids[j];
+                auto src=(p<n?x+p*d:q+(p-n)*d)+b;
+                auto v=u+I(j)*width;float w=weight[j];
                 for(int c=0;c<size;c++) {
-                    v[c]=(.5f*src[c]-.5f*x[I(first+i)*d+b+c])*factor;
+                    v[c]=(.5f*src[c]-.5f*query[b+c])*factor;
                     shift[c]-=w*v[c];
                 }
             }
             for(int j=0;j<k;j++) {
                 auto v=u+I(j)*width;
-                float s=std::sqrt(weight[I(i)*k+j]);
+                float s=std::sqrt(weight[j]);
                 for(int c=0;c<size;c++) v[c]=s*(v[c]+shift[c]);
                 for(int t=0;t<=j+1;t++) {
                     int l=t<=j?t:k;
@@ -95,6 +96,23 @@ static void products(const Call& a) {
                 }
             }
         }
+    }
+};
+static void products(const Call& a) {
+    int m=a.n(0),n=a.n(1),k=a.n(2),first=a.n(3),d=a.n(4);
+    require(a.n(5)==0 && a.n(6)==d && k<INT32_MAX);
+    Features data(a[0],a[1],first,m);
+    require(data.d==d && data.n==n);
+    auto ids=a[2].mat<I>(m,k);auto weight=a[3].mat<float>(m,k);
+    auto scale=a[4].read<float>(m);I pitch=I(k)*(k+1);
+    auto out=a[5].write<float>(product(pitch,m));
+    I work=I(k+1)*Features::width;
+    auto tile=scratch<float>(a.threads,work);
+    #pragma omp parallel for num_threads(a.threads) schedule(static)
+    for(int i=0;i<m;i++) {
+        auto u=tile.get()+I(omp_get_thread_num())*work;
+        auto block=out+I(i)*pitch;
+        data.form(i,k,ids+I(i)*k,weight+I(i)*k,scale[i],block,u);
         for(int j=0;j<k;j++) for(int l=0;l<j;l++) block[I(l)*(k+1)+j]=block[I(j)*(k+1)+l];
     }
 }
@@ -119,15 +137,26 @@ static void solve(float* a,float* s,int k,int d,float ridge) {
         s[I(j)*d+c]=u/a[I(j)*k+j];
     }
 }
-static void chart(const Call& a) {
+static void chart(const Call& a,bool fused) {
     int m=a.n(0),k=a.n(1),d=a.n(2);
     require(k>0 && k<INT32_MAX && d>0);
     I pitch=product(k,k+1);
-    auto product_table=a[0].read<float>(product(m,pitch));
+    // A fused chart consumes only the lower triangle and the column of
+    // query products. No m by k by (k+1) array is needed for this path.
+    auto product_table=fused?nullptr:a[0].read<float>(product(m,pitch));
+    std::optional<Features> data;
+    I work=0;
+    if(fused) {
+        data.emplace(a[0],a[10],a.n(3),m);
+        work=pitch+I(k+1)*Features::width;
+    }
+    auto panels=scratch<float>(a.threads,work);
     auto weight=a[1].mat<float>(m,k),reach=a[2].read<float>(m),near=a[3].read<float>(m);
     auto y=a[4].mat<float>(a[4].rows(),d);auto ids=a[5].mat<I>(m,k);
     auto origin=a[6].mat<float>(m,d),copy=a[7].read<float>(m);
     auto out=a[8].dest<float>(m,d),gram=a[9].opt_out<float>(product(m,I(d)*d));
+    I y_lim=a[4].rows(),x_lim=fused?I(data->n)+a[0].rows():y_lim;
+    for(I t=0;t<I(m)*k;t++) require(ids[t]>=0 && ids[t]<y_lim && (!fused || ids[t]<x_lim));
     I block=product(2*I(k),I(k)+d+1);
     require(block<=INT64_MAX-d);
     auto temp=scratch<float>(a.threads,block+d);
@@ -135,7 +164,12 @@ static void chart(const Call& a) {
     for(int i=0;i<m;i++) {
         auto g=temp.get()+I(omp_get_thread_num())*(block+d),h=g+I(k)*k;
         auto v=h+I(k)*k,s=v+I(k)*d,w=s+I(k)*d,root=w+k,mean=root+k;
-        auto table=product_table+I(i)*pitch;
+        const float* table;
+        if(fused) {
+            auto panel=panels.get()+I(omp_get_thread_num())*work;
+            data->form(i,k,ids+I(i)*k,weight+I(i)*k,reach[i],panel,panel+pitch);
+            table=panel;
+        }else table=product_table+I(i)*pitch;
         auto q=out+I(i)*d;
         float trace=0,squares=0,spread=0;
         for(int j=0;j<k;j++) {
@@ -298,7 +332,8 @@ static bool execute(Name name,const Call& a) {
     else if(name=="nearest_in_lists") exact(a);
     else if(name=="row_products") products(a);
     else if(name=="climb") climb(a);
-    else if(name=="chart") chart(a);
+    else if(name=="chart") chart(a,false);
+    else if(name=="place_chart") chart(a,true);
     else return false;
     return true;
 }

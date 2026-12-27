@@ -288,6 +288,109 @@ static void weighted(const Call& a){
             pair_grad(b,c,pot,held,grad_c,pot_c,int(i),int(min(i+256,I(used))));
     }
 }
+
+// Long-range sums. A lane owns one destination, so the source order,
+// including the wider accumulator in the reverse direction, never changes.
+template<bool> struct Precision;
+template<> struct Precision<true> { using F=__m256; using A=__m512d; };
+template<> struct Precision<false> { using F=V; using A=V; };
+template<bool outside,bool charged>
+__attribute__((noinline)) static void across(const Image& out,const XY* y,const int* far,
+        const Byte* is_far,int cols,int first,int stop) {
+    constexpr int lanes=outside?8:16;
+    using F=typename Precision<outside>::F;
+    using A=typename Precision<outside>::A;
+    for(I start=first;start<stop;start+=lanes) {
+        int count=int(min(I(lanes),stop-start));
+        F x{},z{};
+        for(int l=0;l<count;l++) {
+            auto v=y[outside?far[start+l]:start+l];x[l]=v.x;z[l]=v.y;
+        }
+        A p{},h{},fx{},fy{},pc{},gx{},gy{};
+        for(int k=0;k<cols;k++) {
+            int j=outside?k:far[k];
+            if constexpr(outside) if(is_far[j]) continue;
+            F dx=x-y[j].x,dy=z-y[j].y;
+            F f=1.f/(1.f+dx*dx+dy*dy);
+            if constexpr(!outside) {
+                if(j>=start && j<start+lanes) f[j-start]=0.f;
+            }
+            F f2=f*f;
+            p+=__builtin_convertvector(f,A);h+=__builtin_convertvector(f2,A);
+            fx+=__builtin_convertvector(f2*dx,A);fy+=__builtin_convertvector(f2*dy,A);
+            if constexpr(charged) {
+                F q=out.q[j]*f;
+                pc+=__builtin_convertvector(q,A);
+                gx+=__builtin_convertvector(q*f*dx,A);gy+=__builtin_convertvector(q*f*dy,A);
+            }
+        }
+        for(int l=0;l<count;l++) {
+            I i=outside?far[start+l]:start+l;
+            out.p[i]+=float(p[l]);out.g[i].x-=float(2*fx[l]);out.g[i].y-=float(2*fy[l]);
+            if(out.held) out.held[i]+=float(h[l]);
+            if constexpr(charged) {
+                out.pc[i]+=float(pc[l]);out.gc[i].x-=float(2*gx[l]);out.gc[i].y-=float(2*gy[l]);
+            }
+        }
+    }
+}
+
+// Rigid proposals have no fixed charge on the receiving end. The
+// charged term uses four source partials and appends the tail to the
+// first; the unweighted sum consumes one source at a time.
+__attribute__((noinline)) static void edge(const XY* q,const XY* s,const float* charge,
+        int m,float* out,int first,int stop) {
+    constexpr int lanes=16;
+    for(I start=first;start<stop;start+=lanes) {
+        int count=int(min(I(lanes),stop-start));
+        V x{},y{},part[4]{};
+        for(int l=0;l<count;l++) { auto p=q[start+l];x[l]=p.x;y[l]=p.y; }
+        int j=0;
+        if(charge) for(;j<=m-4;j+=4) {
+            #pragma GCC unroll 4
+            for(int k=0;k<4;k++) {
+                V dx=x-s[j+k].x,dy=y-s[j+k].y;
+                part[k]+=charge[j+k]/(1.f+dx*dx+dy*dy);
+            }
+        }
+        for(;j<m;j++) {
+            V dx=x-s[j].x,dy=y-s[j].y;
+            part[0]+=(charge?charge[j]:1.f)/(1.f+dx*dx+dy*dy);
+        }
+        V a=part[0]+part[1]+part[2]+part[3];
+        for(int l=0;l<count;l++) if(std::isfinite(out[start+l])) out[start+l]+=a[l];
+    }
+}
+
+// The three bars of a stencil have different lengths. Evaluate their
+// terms in packets but add each bar in original distance-table order.
+__attribute__((noinline)) static float field_at(const Cells& cells,XY v,const XY* points,const float* q) {
+    V vx=val(v.x),vy=val(v.y);
+    Id even=_mm512_setr_epi32(0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30);
+    Id odd=_mm512_setr_epi32(1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31);
+    float result=0;
+    int x=cell(v.x,cells.x,cells.inv,cells.nc),y=cell(v.y,cells.y,cells.inv,cells.nc);
+    for(int j=max(0,x-1);j<=min(cells.nc-1,x+1);j++) {
+        I first=I(j)*cells.nc+max(0,y-1),last=I(j)*cells.nc+min(cells.nc-1,y+1);
+        int lo=first?cells.end[first-1]:0,hi=cells.end[last];float s=0;
+        for(I p=lo;p<hi;p+=16) {
+            Mask valid=prefix(hi-p);
+            V a=_mm512_maskz_loadu_ps(prefix(2*(hi-p)),points+p);
+            V b=p+8<hi?_mm512_maskz_loadu_ps(prefix(2*(hi-p-8)),points+p+8):V{};
+            V dx=vx-_mm512_permutex2var_ps(a,even,b),dy=vy-_mm512_permutex2var_ps(a,odd,b);
+            V d=dx*dx+dy*dy;
+            Mask keep=_mm512_mask_cmp_ps_mask(valid,d,val(cells.rc2),_CMP_LT_OQ);
+            if(!keep) continue;
+            V u=val(cells.down)*d;
+            exp16_inplace(u);
+            u=_mm512_maskz_div_ps(keep,u,val(1)+d);
+            if(q) u*=load(q+p,valid);
+            for(int l=0;l<16;l++)s+=u[l];
+        }
+        result+=s;
+    }
+    return result;
+}
 } // wide
 #pragma GCC pop_options
 #endif
@@ -326,6 +429,9 @@ static void potential(const Call& a) {
     bool near=a.n(6) && nf;
     require(!near || (source && a[1].rows()>=nf));
     field::Origin box(a[4],0,0,max(4,m),max(4,m));
+#if MERIDIAN_PACKET
+    bool packet=__builtin_cpu_supports("x86-64-v4");
+#endif
     #pragma omp parallel for num_threads(a.threads) schedule(dynamic,256)
     for(int i=0;i<n;i++) {
         XY v=y[i];float p=0;
@@ -335,6 +441,12 @@ static void potential(const Call& a) {
             p=box.value(r,phi);
         }
         if(near) {
+#if MERIDIAN_PACKET
+            if(packet) {
+                out[i]=p+cells.self*wide::field_at(cells,v,source,charge);
+                continue;
+            }
+#endif
             float s=0;
             cells.ranges(v,[&](int lo,int hi) {
                 float u=0;
@@ -356,6 +468,13 @@ static void fringe(const Call& a) {
     int n=a.n(0),m=a.n(1);
     auto q=a[0].xy(n),s=a[1].xy(m);auto charge=a[2].opt<float>(m);
     auto out=a[3].write<float>(n);
+#if MERIDIAN_PACKET
+    if(__builtin_cpu_supports("x86-64-v4")) {
+        #pragma omp parallel for num_threads(a.threads) schedule(static)
+        for(I i=0;i<n;i+=16) wide::edge(q,s,charge,m,out,int(i),int(min(i+16,I(n))));
+        return;
+    }
+#endif
     #pragma omp parallel for num_threads(a.threads) schedule(static)
     for(int i=0;i<n;i++) {
         if(!std::isfinite(out[i])) continue;
@@ -374,6 +493,15 @@ template<bool outside> static void beyond(const Call& a) {
     auto is_far=outside?a[2].read<Byte>(n):nullptr;
     Image out(a,2+outside,n);
     int rows=outside?m:n,cols=outside?n:m;
+#if MERIDIAN_PACKET
+    if(__builtin_cpu_supports("x86-64-v4")) {
+        constexpr int width=outside?8:16;
+        auto sum=out.q?wide::across<outside,true>:wide::across<outside,false>;
+        #pragma omp parallel for num_threads(a.threads) schedule(static)
+        for(I i=0;i<rows;i+=width) sum(out,y,far,is_far,cols,int(i),int(min(i+width,I(rows))));
+        return;
+    }
+#endif
     using Sum=std::conditional_t<outside,double,float>;
     #pragma omp parallel for num_threads(a.threads) schedule(static)
     for(int t=0;t<rows;t++) {

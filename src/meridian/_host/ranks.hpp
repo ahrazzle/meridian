@@ -233,9 +233,30 @@ inline V exponential(V x) {
     return _mm512_mask_mov_ps(result,_mm512_cmp_ps_mask(x,val(INFINITY),_CMP_NLT_UQ),x);
 }
 
+// AVX unpack interleaves coordinates within each 128-bit subpacket.
+// Use a 64-bit load/add/store for each point but keep duplicate scatters
+// in the original traversal order; no atomic or horizontal reductions.
+using Duo=float __attribute__((vector_size(8),aligned(4)));
+inline void scatter_pair(XY& dest,const V& block,int at,bool minus) {
+    Duo x,u;
+    std::memcpy(&x,&dest,sizeof(XY));
+    std::memcpy(&u,(const char*)&block+at*sizeof(XY),sizeof(XY));
+    x=minus?x-u:x+u;
+    std::memcpy(&dest,&x,sizeof(XY));
+}
+inline void weave(V& u,V& v) {
+    V a=u,b=v;
+    u=_mm512_unpacklo_ps(a,b);v=_mm512_unpackhi_ps(a,b);
+}
+// Provided there are spare address bits, carry the tie ordinal above
+// the endpoint. An unsigned compare of two packed addresses then orders
+// ties by original slot. Otherwise retain the independent ordinal vector.
+template<bool compact>
 __attribute__((noinline)) static void step(const args& a,XY* add,int begin,int end,
         const vector<Pair>& net,const vector<int>& counts,Vec* pool,Id* index) {
     int w=a.w,m=a.m;
+    int shift=std::bit_width(U(a.N+a.first-1));
+    Key mask=one(int((U(1)<<shift)-1));
     V *s=reinterpret_cast<V*>(pool),*back=s+w,*dx=back+w,*dy=dx+m,
       *d=dy+m,*pull=d+m,*ax=pull+m,*ay=ax+w;
     Key *ord=reinterpret_cast<Key*>(index),*id=ord+w,*sel=id+w;
@@ -248,7 +269,9 @@ __attribute__((noinline)) static void step(const args& a,XY* add,int begin,int e
         for(int j=0;j<w;j++){
             id[j]=_mm512_loadu_si512(far+B*j);
             auto r=points(a.Y,id[j],all);
-            s[j]=distance(x.x-r.x,x.y-r.y);back[j]=V{};ord[j]=one(j);
+            s[j]=distance(x.x-r.x,x.y-r.y);back[j]=V{};
+            if constexpr(compact) id[j]=_mm512_or_si512(id[j],one(std::bit_cast<int>(U(j)<<shift)));
+            else ord[j]=one(j);
         }
         for(int j=0;j<m;j++){
             sel[j]=_mm512_loadu_si512(near+B*j);
@@ -257,14 +280,28 @@ __attribute__((noinline)) static void step(const args& a,XY* add,int begin,int e
         }
         for(Pair c:net){
             int i=c.i,j=c.j;
-            V u=s[i],v=s[j];Key p=ord[i],q=ord[j];
-            Mask flip=_mm512_cmp_ps_mask(u,v,_CMP_GT_OQ)|
-                _mm512_mask_cmpgt_epi32_mask(_mm512_cmp_ps_mask(u,v,_CMP_EQ_OQ),p,q);
-            s[i]=_mm512_min_ps(u,v);s[j]=_mm512_max_ps(u,v);
-            ord[i]=_mm512_mask_blend_epi32(flip,p,q);ord[j]=_mm512_mask_blend_epi32(flip,q,p);
+            V u=s[i],v=s[j];
             Key left=id[i],right=id[j];
+            Mask ties=_mm512_cmp_ps_mask(u,v,_CMP_EQ_OQ);
+            Mask flip=_mm512_cmp_ps_mask(u,v,_CMP_GT_OQ);
+            if constexpr(compact) flip|=_mm512_mask_cmpgt_epu32_mask(ties,left,right);
+            else {
+                Key p=ord[i],q=ord[j];
+                flip|=_mm512_mask_cmpgt_epi32_mask(ties,p,q);
+                ord[i]=_mm512_mask_blend_epi32(flip,p,q);ord[j]=_mm512_mask_blend_epi32(flip,q,p);
+            }
+            s[i]=_mm512_min_ps(u,v);s[j]=_mm512_max_ps(u,v);
             id[i]=_mm512_mask_blend_epi32(flip,left,right);id[j]=_mm512_mask_blend_epi32(flip,right,left);
         }
+        if constexpr(compact) for(int j=0;j<w;j++)id[j]=_mm512_and_si512(mask,id[j]);
+        // A quarter packet of upcoming rows hides the latency of a
+        // dirty cache line. No address before a frozen prefix is touched.
+        constexpr int ahead=B/4;
+        auto warm=[&](int l) {
+            for(int j=0;j<m;j++)__builtin_prefetch(add+index[2*w+j].v[l],1,1);
+            for(int j=0;j<w;j++)__builtin_prefetch(add+index[w+j].v[l],1,1);
+        };
+        if(!a.first) for(int l=0;l<min(ahead,count);l++)warm(l);
         for(int z=0;z<a.sizes;z++){
             auto lev=a.levels[z];int c=counts[z],size=lev.size;
             V mean{},total{};
@@ -300,23 +337,29 @@ __attribute__((noinline)) static void step(const args& a,XY* add,int begin,int e
         V fx{},fy{};
         for(int j=0;j<m;j++){
             V u=pull[j]/d[j];dx[j]*=u;dy[j]*=u;fx+=dx[j];fy+=dy[j];
+            weave(dx[j],dy[j]);
         }
         for(int j=0;j<w;j++){
             V u=back[j]/s[j];auto r=points(a.Y,id[j],all);
             ax[j]=u*(x.x-r.x);ay[j]=u*(x.y-r.y);fx-=ax[j];fy-=ay[j];
+            weave(ax[j],ay[j]);
         }
         // Repeated destinations must never be coalesced or reordered.
         Vec force_x,force_y;
         _mm512_store_ps(force_x.v,fx);_mm512_store_ps(force_y.v,fy);
-        auto get=[](const V* v,int j,int l){return reinterpret_cast<const Vec*>(v)[j].v[l];};
         for(int l=0;l<count;l++){
+            if(!a.first && l+ahead<count)warm(l+ahead);
+            auto nearxy=l&2?dy:dx,farxy=l&2?ay:ax;
+            int slot=2*(l/4)+(l&1);
             for(int j=0;j<m;j++){
                 int k=index[2*w+j].v[l]-a.first;
-                if(k>=0){add[k].x-=get(dx,j,l);add[k].y-=get(dy,j,l);}
+                if(k<0) continue;
+                scatter_pair(add[k],nearxy[j],slot,true);
             }
             for(int j=0;j<w;j++){
                 int k=index[w+j].v[l]-a.first;
-                if(k>=0){add[k].x+=get(ax,j,l);add[k].y+=get(ay,j,l);}
+                if(k<0) continue;
+                scatter_pair(add[k],farxy[j],slot,false);
             }
             add[base+l].x+=force_x.v[l];add[base+l].y+=force_y.v[l];
         }
@@ -368,7 +411,9 @@ static void forces(const Call& a,bool packed=false) {
             if(packed) {
                 args part=p;
                 part.T+=span(n)*j*m;part.W+=span(n)*j*w;
-                wide::step(part,h,lo,hi,net,limit,storage,slots);
+                const int bits=std::bit_width(U(n+first-1))+std::bit_width(U(max(w-1,0)));
+                auto kernel=bits<=32?wide::step<true>:wide::step<false>;
+                kernel(part,h,lo,hi,net,limit,storage,slots);
                 continue;
             }
 #endif

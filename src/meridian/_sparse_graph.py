@@ -4,6 +4,8 @@ from __future__ import annotations
 import numpy as np
 from numba import njit, prange
 
+from ._metrics import _SEED_ZERO, _SEED_MASS
+
 
 @njit(cache=True)
 def _extract_csr_topk(
@@ -179,7 +181,7 @@ def _seed_graph_landmarks(indptr, indices, data, comp_labels, n_comp, n_macro, a
         for i in range(n):
             if (not is_chosen[i]) and np.isfinite(min_dist[i]) and min_dist[i] > max_d:
                 max_d = min_dist[i]
-        if max_d <= 1e-15:
+        if max_d <= _SEED_ZERO:
             # Pick first unchosen finite or unvisited node deterministically
             picked = -1
             for t in range(len(seed_order)):
@@ -195,7 +197,7 @@ def _seed_graph_landmarks(indptr, indices, data, comp_labels, n_comp, n_macro, a
                 if (not is_chosen[i]) and np.isfinite(min_dist[i]) and min_dist[i] > 0.0:
                     w = (min_dist[i] / max_d) ** (2.0 * alpha)
                     total += w
-            if total <= 1e-30:
+            if total <= _SEED_MASS:
                 picked = -1
                 for t in range(len(seed_order)):
                     u = seed_order[t]

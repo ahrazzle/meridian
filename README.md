@@ -1,4 +1,4 @@
-# MERIDIAN (meridian-embed 0.26.0)
+# MERIDIAN (meridian-embed 0.27.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/meridian/blob/main/paper/MERIDIAN.pdf)
 [![PyPI](https://img.shields.io/pypi/v/meridian-embed.svg)](https://pypi.org/project/meridian-embed/)
@@ -8,7 +8,13 @@ https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
 
 **MERIDIAN** is a zero-tuning-knob manifold embedding library for tabular and single-cell data. It preserves local neighborhoods, unrolls curved manifolds without distorting flat clouds, and supports zero-drift out-of-sample `transform()` and streaming `partial_fit()` from small tables up to tens of millions of cells.
 
-In **0.26.0**, full-epoch CUDA Graph capture/replay, exact warp-tiled direct Cauchy repulsion (N ≤ 24,725), shared-memory warp Cholesky chart solves, and lossless deferred reference staging accelerate L4 fits **3.0×–5.5×** (10k in **0.38 s**, 4096-D in **0.30 s**), cut total GPU + Host memory **2.1×–2.2×** (10k **522 MiB**, 14.3M Atlas **-8.0 GiB**), and keep Open-20 quality within 0.0005.
+In **0.27.0**, compiled C++20/OpenMP 3-D spatial kernels, worker-streamed host charts, and batched diagnostic reductions speed 8-core CPU 3-D fits **2.2×–3.1×** (60k 3-D in **36.7 s**, **1.78×** less RAM), accelerate 6-diagnostic queries **3.0×–4.2×**, cut 60k 2-D peak RAM **1.44×** (**229 MiB**), load **zero** Numba/LLVM/PyTorch on compiled CPU runs, and keep **bit-exact SHA-256 parity**.
+
+![MERIDIAN 0.27.0 compiled 3-D CPU, streamed host chart, and GPU non-regression benchmarks](docs/meridian-v027-cpu-3d-streaming.png)
+
+*Matched-hardware 0.26.0 vs. 0.27.0 wheels (zero PyTorch; zero Numba/LLVM on compiled CPU): Panel A shows 8-core EPYC AB/BA speedups (2.67× mean 60k 3-D, 3.01×–4.15× diagnostics, 1.12×–2.02× queries); Panel B shows 1.05×–1.78× lower peak CPU RAM with bit-exact SHA-256 parity; Panel C shows L4 GPU parity (within 17%) and null controls.*
+
+In **0.26.0**, full-epoch CUDA Graph capture/replay, exact warp-tiled direct Cauchy repulsion (N ≤ 24,725), shared-memory warp Cholesky chart solves, and lossless deferred reference staging accelerated L4 fits **3.0×–5.5×** (10k in **0.38 s**, 4096-D in **0.30 s**) and cut total GPU + Host memory **2.1×–2.2×** (10k **522 MiB**, 14.3M Atlas **-8.0 GiB**).
 
 ![MERIDIAN 0.26.0 full-epoch CUDA graph speedups, total Host + VRAM memory cuts, and Open-20 quality parity](docs/meridian-v026-cuda-graphs.png)
 
@@ -59,6 +65,25 @@ In **0.22.0**, custom full-row CUDA operators sped up warm H100 atlases and extr
 ![MERIDIAN 0.18.0 full-row CUDA megascale comparison](docs/meridian-v018-real-maps.png)
 
 *Full-row CUDA maps across 585k lung, 1.26M immune, 1.3M mouse brain, and 14.27M 607-species atlases.*
+
+## What Changed in 0.27.0 (Zero-JIT Compiled 3-D CPU, 3–4× Faster Diagnostics & Streamed Host Charts)
+
+- **Compiled C++20/OpenMP 3-D runtime (`_host/spatial.hpp`, `volume.hpp`, `charts.hpp`, `contrast.hpp`, `local.hpp`, `paths.hpp`):** Compiles every remaining 3-D CPU kernel with zero Numba/LLVM imports. On 8 AMD EPYC cores, 60k 3-D fit drops 98.18 → **36.71 s** (**2.67×** mean; **3.13×** cold), warm fit drops **2.20×** (**36.59 s**), and peak RAM drops **1.78×** (**656 MiB**).
+- **Worker-streamed host charts & diagnostics (`_host/query.hpp`, `locate.hpp`, `_calibrate_cpu.py`):** Streams lower-triangular chart features per OpenMP worker (removing `M × k × (k + 1)` cubes) and fuses diagnostic reductions. 10k queries run **1.12×–2.02× faster**, 6-diagnostic queries run **3.01×–4.15× faster** (**0.161–0.181 s**), and 60k 2-D peak RAM drops **1.44×** (**229 MiB**).
+- **Early CPU graph finalization & hardening (`meridian.py`, `spatial.hpp`, `query.hpp`, `ranks.hpp`):** Finalizes CPU `all_rows` adjacency before target allocation (585k Lung 47.15 → **44.41 s**, **1,007 MiB**), adds index-bounds `require()` checks, enforces 8-byte alignment in `_calibrate_cpu.py`, and keeps bit-exact SHA-256 parity vs. 0.26.0.
+- **Unregressed GPU CUDA Graphs:** Verified on NVIDIA L4 (10k warm 0.401 → **0.370 s**, 524 MiB Total; 2k × 4,096 warm 0.307 → 0.312 s, 633 MiB Total; 250k Gaussian Total 2,239 → **2,190 MiB**, 0/0 dups, 0.0 drift; 0 `libtorch`/`libnvrtc`/`libcublas`).
+
+| Matched-Hardware Benchmark (0.26.0 → 0.27.0) | Hardware | Peak Mem (MiB) | CPU/GPU Fit Wall (s) | Query / Diag Wall (s) | Parity / Controls |
+|---|---|---:|---:|---:|---|
+| **CPU8 60k × 50 KMNIST 3-D (AB/BA)** | 8-core CPU | 1166.6 → **655.6** (1.78×) | 98.18 → **36.71** (2.67×) | diag 0.561 → **0.161** (3.48×) | Bit-exact SHA-256, 0 Numba/LLVM/torch |
+| **CPU8 60k × 50 KMNIST 2-D (AB/BA)** | 8-core CPU | 329.7 → **228.8** (1.44×) | 5.48 → **5.00** (1.10×) | diag 0.690 → **0.166** (4.15×) | tr 0.310→**0.154 s**, exact T=1/4/8 |
+| **CPU8 220k × 50 Clustered 2-D** | 8-core CPU | 532.5 → **494.6** (1.08×) | 20.89 → **18.30** (1.14×) | diag 0.706 → **0.177** (3.98×) | tr 0.329→**0.191 s**, bit-exact SHA-256 |
+| **CPU8 585k × 30 Human Lung 2-D** | 8-core CPU | 1060.0 → **1006.8** (1.05×) | 47.15 → **44.41** (1.06×) | diag 0.545 → **0.181** (3.01×) | tr 0.369→**0.267 s**, exact all 585k rows |
+| **L4 10k × 50 GPU (regression gate)** | NVIDIA L4 | 523.7 → 524.2 (Host+VRAM) | 0.401 → **0.370** (warm) | tr 0.008 → **0.008** (7.5 ms) | cold 0.771→**0.694 s**, 0 torch/nvrtc |
+| **L4 2k × 4096 Wide-D (regression gate)** | NVIDIA L4 | 632.1 → 632.5 (Host+VRAM) | 0.307 → 0.312 (warm) | tr 0.019 → 0.021 (20.5 ms) | Same 304 MiB VRAM, 0 cublas |
+| **L4 250k / 250k 50-D Gaussian** | NVIDIA L4 | 2239.2 → **2190.4** (Total) | 4.206 → 4.275 (fit) | pf 4.749 → **4.505** (1.05×) | 0/0 dups, 0.0 drift, 0 false unrolls |
+
+*Note: All four 8-core CPU workloads produce bit-identical SHA-256 embeddings, queries, and diagnostics vs. 0.26.0 (0 Numba, 0 LLVM, 0 PyTorch loaded); L4 GPU differences stay within 17% single-run noise (10k 1st transform 16.5 → 19.2 ms, 2nd 7.65 → 7.54 ms; warm fit 0.401 → 0.370 s) with identical physical VRAM (232 / 304 / 1,286 MiB).*
 
 ## What Changed in 0.26.0 (Full-Epoch CUDA Graphs, Shared-Warp Chart Solve & 2.2× Lower Total GPU Memory)
 
