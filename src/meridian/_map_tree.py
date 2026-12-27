@@ -101,34 +101,72 @@ __device__ __forceinline__ unsigned minimum(unsigned x) {
 #endif
 }
 
-// best is ascending, one strip of 32 consecutive keys per register. Attach
-// a descending strip. The first bitonic split discards the higher half,
-// then merge the survivors across strips and across lanes.
+// Reserve one extra leaf per warp. When that leaf spills into the
+// candidate set, bisect the unsigned distance and ordinal together.
+// A bound with k witnesses is safe for the whole remaining traversal;
+// there is no need to determine the exact k-th key until the last sort.
 template<int strips>
-__device__ __forceinline__ void insert(Key (&best)[strips], Key x, int lane) {
+__device__ __forceinline__ int prune(Key* list, int count, int k, Key& last, int lane) {
+    constexpr int batches = strips + 1;
+    Key keys[batches];
+    unsigned low = full, high = 0;
     #pragma unroll
-    for (int g = 2; g <= 32; g <<= 1) {
-        #pragma unroll
-        for (int s = g >> 1; s; s >>= 1) {
-            Key v = __shfl_xor_sync(full, x, s);
-            x = bool(lane & g) == bool(lane & s) ? max(v, x) : min(v, x);
-        }
+    for (int a = 0; a < batches; ++a) {
+        int at = a * 32 + lane;
+        Key x = at < count ? list[at] : missing;
+        keys[a] = x;
+        if (at < count) high = max(high, unsigned(x >> 32));
+        low = min(low, unsigned(x >> 32));
     }
-    best[strips - 1] = min(best[strips - 1], x);
-    #pragma unroll
-    for (int h = strips >> 1; h; h >>= 1) {
+    Key lo = Key(minimum(low)) << 32;
+    Key hi = (Key(~minimum(~high)) << 32) | 0x7fffffff;
+    Key limit;
+    for (;;) {
+        // Real ordinals use only 31 bits. Ignore the unused half of a
+        // word when bisecting by distance, then resolve ties by ordinal.
+        unsigned a = unsigned((lo + 0x80000000LL) >> 32), b = unsigned(hi >> 32);
+        limit = a < b ? ((Key((a + b) >> 1) << 32) | 0x7fffffff) : lo + ((hi - lo) >> 1);
+        int seen = 0;
         #pragma unroll
-        for (int r = 0; r < strips; ++r) if (!(r & h)) {
-            Key a = best[r], b = best[r + h];
-            best[r] = min(a, b); best[r + h] = max(a, b);
-        }
+        for (int j = 0; j < batches; ++j)
+            seen += __popc(__ballot_sync(full, keys[j] != missing && keys[j] <= limit));
+        if (seen < k) lo = limit + 1;
+        else if (seen > strips * 32) hi = limit - 1;
+        else break;
     }
+    int kept = 0;
     #pragma unroll
-    for (int s = 16; s; s >>= 1) {
+    for (int j = 0; j < batches; ++j) {
+        bool ok = keys[j] != missing && keys[j] <= limit;
+        unsigned take = __ballot_sync(full, ok);
+        if (ok) list[kept + __popc(take & ((1u << lane) - 1u))] = keys[j];
+        kept += __popc(take);
+    }
+    __syncwarp();
+    last = min(last, limit);
+    return kept;
+}
+
+// Sort the survivors just once. A run shorter than a warp compares
+// lanes. Longer runs first compare strips held by the same lane.
+template<int strips>
+__device__ __forceinline__ void sort_all(Key (&v)[strips], int lane) {
+    #pragma unroll
+    for (int g = 2; g <= strips * 32; g <<= 1) {
         #pragma unroll
-        for (int r = 0; r < strips; ++r) {
-            Key v = __shfl_xor_sync(full, best[r], s);
-            best[r] = lane & s ? max(v, best[r]) : min(v, best[r]);
+        for (int h = g >> 1; h; h >>= 1) {
+            #pragma unroll
+            for (int a = 0; a < strips; ++a) {
+                if (h < 32) {
+                    Key other = __shfl_xor_sync(full, v[a], h);
+                    bool down = bool((a * 32 + lane) & g) ^ bool(lane & h);
+                    v[a] = down ? max(v[a], other) : min(v[a], other);
+                } else if (!(a & (h >> 5))) {
+                    Key x = v[a], y = v[a + (h >> 5)];
+                    v[a] = (a & (g >> 5)) ? max(x, y) : min(x, y);
+                    v[a + (h >> 5)] = (a & (g >> 5)) ? min(x, y) : max(x, y);
+                }
+            }
         }
     }
 }
@@ -163,8 +201,10 @@ __device__ __forceinline__ void search(const float* q, const float* s, const Box
     const int lane = threadIdx.x & 31;
     const float* z = (q ? q : s) + Key(i) * DIM;
     const Key before = after ? after[i] : -1;
+    __shared__ Key pool[4][32 * (strips + 1)];
+    Key* list = pool[threadIdx.x >> 5];
     Key best[strips], last = missing;
-    for (int r = 0; r < strips; ++r) best[r] = missing;
+    int used = 0;
     // A stack of pending children, one mask per level saved in its own lane.
     // Each base-32 digit of the box index is one step down from the root.
     unsigned saved = 0, pending = full;
@@ -190,9 +230,13 @@ __device__ __forceinline__ void search(const float* q, const float* s, const Box
                 Key w = d << 32 | p;
                 if (w > before) key = w;
             }
-            if (__any_sync(full, key < last)) {
-                insert(best, key, lane);
-                last = get(best, k - 1);
+            unsigned take = __ballot_sync(full, key < last);
+            if (take) {
+                int at = used + __popc(take & ((1u << lane) - 1u));
+                if (key < last) list[at] = key;
+                __syncwarp();
+                used += __popc(take);
+                if (used > 32 * strips) used = prune<strips>(list, used, k, last, lane);
             }
         }
         if (child >= 0) {
@@ -206,12 +250,16 @@ __device__ __forceinline__ void search(const float* q, const float* s, const Box
             pending = __shfl_sync(full, saved, level);
         }
     }
+    #pragma unroll
+    for (int a = 0; a < strips; ++a) best[a] = a * 32 + lane < used ? list[a * 32 + lane] : missing;
+    sort_all(best, lane);
+    last = get(best, k - 1);
     if (after && !lane) after[i] = last;
-    Key row = q ? i : order[i];
+    Key row = q || !order ? i : order[i];
     for (int a = 0; a < count; a += 32) {
         int col = a + lane, rank = col < count ? ranks[col] : 0;
         int j = int(get(best, rank));
-        if (col < count) out[row * width + col] = int(order[j]);
+        if (col < count) out[row * width + col] = order ? int(order[j]) : j;
     }
 }
 
@@ -317,9 +365,12 @@ class MapTree:
         return xp.empty_like(r2).index_copy_(0, self.order, r2)
 
     @xp.no_grad()
-    def nearest(self, Q: xp.Tensor | None, k: int, ranks: list[int] | None = None, out=None):
+    def nearest(self, Q: xp.Tensor | None, k: int, ranks: list[int] | None = None, out=None, *, in_tree=False):
         """The k rows nearest to every place of Q, nearest first; of every row, itself left out, if Q is None. ranks: only these of them, counted from 0, in ascending order.
-        out: where to put them, a tensor or a table in main memory that the device writes (see `_stream`)."""
+        out: where to put them, a tensor or a table in main memory that the device writes (see `_stream`).
+        in_tree: retain tree ordinals on both axes for a spatially ordered CUDA self-search."""
+        if in_tree and (Q is not None or self.boxes is None):
+            raise ValueError("Tree ordinals require a CUDA self-search")
         (N, dim), dev = self.places.shape, self.places.device
         M, own = (N, 1) if Q is None else (len(Q), 0)
         if Q is not None and (Q.device != dev or Q.dtype != self.places.dtype or Q.shape[1:] != (dim,)):
@@ -339,7 +390,7 @@ class MapTree:
                 there = [c for c, r in enumerate(ranks) if done <= r < done + part]
                 dest = _column(out, there[0] if there else 0)
                 take = xp.tensor([ranks[c] - done for c in there], device=dev, dtype=xp.int32)
-                _launch_ex(source(dim), f"search{strips}".encode(), (q, self.places, boxes, self.order, take, after, dest),
+                _launch_ex(source(dim), f"search{strips}".encode(), (q, self.places, boxes, None if in_tree else self.order, take, after, dest),
                            (M, N, part, len(there), len(ranks), root, offset), (M * WARP + _THREADS - 1) // _THREADS, _THREADS)
             return out
         take = xp.tensor(ranks, device=dev, dtype=xp.int32)

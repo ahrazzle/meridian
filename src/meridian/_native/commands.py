@@ -14,7 +14,8 @@ from .buffer import View, state
 
 
 class _Tape:
-    def __init__(self, dev, args, dyn):
+    def __init__(self, dev, args, dyn, *, fixed=False):
+        self.fixed = fixed
         self.dev = dev
         self.stream = dev.stream
         self.commands = []
@@ -61,11 +62,19 @@ class _Tape:
             if base <= ptr < base + n:
                 self.patches[-1].append((target, index, offset + ptr - base))
                 return
-        self.valid = False
+        # In a fixed graph the caller owns all non-temporary operands
+        # through the last replay. Only its short-lived scratch moves.
+        if not self.fixed:
+            self.valid = False
 
     def kernel(self, entry, grid, block, shared, args):
         if not self.valid:
             return
+        if self.fixed:
+            # Patching a temporary embedded in a strided descriptor must
+            # not overwrite the argument supplied by the caller.
+            args = tuple(type(x).from_buffer_copy(x) if isinstance(x, (Ref, Grid, ct.c_void_p,
+                         ct.c_int, ct.c_longlong, ct.c_double, ct.c_float)) else x for x in args)
         t = _Arguments(len(args))
         table = t.pack(self.dev, args)
         refs = []
@@ -115,6 +124,10 @@ class _Tape:
             scratch = self.dev.allocate(self.size)
         except DeviceFull:
             return False
+        self.issue(scratch, args, dyn)
+        return True
+
+    def issue(self, scratch, args=(), dyn=()):
         for slot, value in zip(self.floats, dyn):
             slot.value = value
         for obj, slots in zip((*args, scratch), self.patches):
@@ -126,7 +139,6 @@ class _Tape:
             status = call(*operands)
             if status:
                 checked((status,))
-        return True
 
 
 def _layout(a):

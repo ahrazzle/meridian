@@ -364,6 +364,10 @@ class Device:
         else:
             self.dispose(cu.cuMemFreeAsync, ptr, stream.handle)
         self.live -= size
+        if (self.live == 0 and self.depth == 0 and not self.closed
+                and self.owner == threading.get_ident() and self.pid == os.getpid()):
+            with self:
+                self.trim()
 
     def _reclaim(self, ptr, size, stream):
         if self.region is not None and self.region.owns(ptr):
@@ -394,6 +398,8 @@ class Device:
     def cublas(self):
         """Return optional lazy (lib, handle) bound to self.stream with IEEE FP32 math, or None."""
         if self._cublas is not None:
+            if self._cublas and self._cublas[0].cublasSetStream_v2(self._cublas[1], self.stream.handle) != 0:
+                return None
             return self._cublas or None
         from . import runtime as _rt
 

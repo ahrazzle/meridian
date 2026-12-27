@@ -423,15 +423,23 @@ def test_in_a_longer_fit_the_slow_forces_are_no_older(dev, monkeypatch):
     seen = {"order": 0, "epochs": 0}
     order, run = module.GlobalOrder.__call__, module._run
 
-    def counted_order(self, *args):
+    def counted_order(self, *args, **kwargs):
         seen["order"] += 1
-        return order(self, *args)
+        return order(self, *args, **kwargs)
 
     def counted_run(name, *args):
         seen["epochs"] += name == b"step"
         return run(name, *args)
+    from meridian._native import epochs as _ep
+    orig_solve = _ep.solve
+    def counted_solve(*args, **kwargs):
+        sched = args[15]
+        seen["epochs"] += len(sched)
+        seen["order"] += sum(1 for _, _, _, refresh, _, _ in sched if refresh)
+        return orig_solve(*args, **kwargs)
     monkeypatch.setattr(module.GlobalOrder, "__call__", counted_order)
     monkeypatch.setattr(module, "_run", counted_run)
+    monkeypatch.setattr(_ep, "solve", counted_solve)
     MERIDIAN(device=dev, seed=0, n_epochs=2800).fit(_blobs(1500)[0])
     assert seen["epochs"] > 300 and seen["epochs"] < 6 * seen["order"]
 

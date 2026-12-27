@@ -94,10 +94,11 @@ def _device_centers(x, first, count, alpha, generator):
 
 
 def _patch_scores(x, centroids, norms):
-    x2 = (x * x).sum(1)
     if xp.native() and x.is_cuda and x.dtype == xp.float32:
         from ._native.products import center_distances
-        return center_distances(x, centroids, x2, norms, kind="sample")
+        from ._native.reduce import square_sum
+        return center_distances(x, centroids, square_sum(x, x.dtype), norms, kind="sample")
+    x2 = (x * x).sum(1)
     return x2[:, None] + norms[None] - 2.0 * (x @ centroids.T)
 
 
@@ -138,7 +139,9 @@ def density_tempered_seeding(
 
         if n_lloyd > 0:
             if is_cuda:
-                x_sub64 = X_sub.double()
+                # Native indexed addition casts the scalar to the destination
+                # precision before the atomic update, not after it.
+                values = X_sub if xp.native() else X_sub.double()
                 ones64 = xp.ones(Ns, device=dev, dtype=xp.float64)
                 for _ in range(n_lloyd):
                     c_norm = (centroids * centroids).sum(dim=1)
@@ -149,7 +152,7 @@ def density_tempered_seeding(
                         a_all[i:i + 32768] = d2.argmin(dim=1)
                     sums = xp.zeros((M0, D), device=dev, dtype=xp.float64)
                     counts = xp.zeros(M0, device=dev, dtype=xp.float64)
-                    sums.index_add_(0, a_all, x_sub64)
+                    sums.index_add_(0, a_all, values)
                     counts.index_add_(0, a_all, ones64)
                     nonempty = counts > 0
                     c_new = centroids.double()

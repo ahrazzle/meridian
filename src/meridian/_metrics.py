@@ -44,10 +44,17 @@ def _backed_dataset_types() -> tuple[type, ...]:
     return tuple(types)
 
 
+def _is_sparse(X) -> bool:
+    """NumPy arrays need neither a sparse matrix nor a second BLAS."""
+    if isinstance(X, np.ndarray):
+        return False
+    from scipy import sparse
+    return sparse.issparse(X)
+
+
 def _is_backed_dataset(X) -> bool:
     """True only for live backed AnnData CSR/CSC datasets or h5py.Dataset instances."""
-    from scipy import sparse
-    if isinstance(X, np.ndarray) or sparse.issparse(X):
+    if isinstance(X, np.ndarray) or _is_sparse(X):
         return False
     types = _backed_dataset_types()
     return bool(types) and isinstance(X, types)

@@ -66,8 +66,12 @@ def startup_units():
     from .. import _allrows, _moves, _calibrate_cuda, _edge_storage, _far_links
     from .. import _affine, _stream, _patch_reduce, _repulsion_cuda, _target_builder, _targets_cuda
     from .. import _screen as near, _tickets as far
+    from . import direct, epochs, motion, queries
 
     for src in (
+        epochs._CONTROL,
+        motion._GROUPS,
+        queries._QUERY,
         _repulsion_cuda._BOUNDARY,
         _affine._READ,
         _moves._SRC,
@@ -79,6 +83,7 @@ def startup_units():
     ):
         yield src, False
     for src in (
+        direct._SRC,
         _edge_storage._PACK,
         _far_links._SRC,
         _repulsion_cuda._SRC,

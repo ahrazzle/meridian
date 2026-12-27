@@ -111,7 +111,7 @@ class Moves:
         self.gen = xp.Generator(device=graph.idx.device).manual_seed(int(seed) + 59)
 
     @xp.no_grad()
-    def pieces(self, Y: xp.Tensor, reach2: float) -> tuple[xp.Tensor, xp.Tensor]:
+    def _components(self, Y: xp.Tensor, reach2: float) -> xp.Tensor:
         N, dev = len(Y), Y.device
         parent = xp.arange(N, device=dev, dtype=xp.int32)
         if dev.type == "cuda":
@@ -119,13 +119,25 @@ class Moves:
         else:
             _run(b"join", (Y, self.graph.idx, parent), (N, self.graph.k, float(reach2)), N)
         _run(b"flatten", (parent,), (N,), N)
+        return parent
+
+    @xp.no_grad()
+    def pieces(self, Y: xp.Tensor, reach2: float) -> tuple[xp.Tensor, xp.Tensor]:
+        N, dev = len(Y), Y.device
+        parent = self._components(Y, reach2)
         root = parent == xp.arange(N, device=dev, dtype=xp.int32)
         piece = (root.cumsum(0) - 1)[parent.long()].to(xp.int32)
         return piece, xp.bincount(piece)
 
-    @xp.no_grad()
-    def __call__(self, Y, vel, push, scales, count: float, rho: float, far: list[float], w_order: float) -> int:
-        graph, links, gen, N, dev = self.graph, self.links, self.gen, len(Y), Y.device
+    def _plan(self, Y, count):
+        graph, gen, N, dev = self.graph, self.gen, len(Y), Y.device
+        if Y.is_cuda and xp.native():
+            from ._native.motion import plan
+            piece = self._components(Y, graph.k / count)
+            own = None if self.order is None else self.order.own(count)
+            partition = plan(Y, piece, float(min(count, _LARGEST)), gen, count, graph.k, own)
+            return (piece, *partition) if partition is not None else None
+
         piece, size = self.pieces(Y, graph.k / count)
         P = len(size)
         from . import _host
@@ -140,7 +152,7 @@ class Moves:
         row = free.index_select(0, piece).nonzero().squeeze(1)
         n = len(row)
         if n == 0:
-            return 0
+            return None
         total_pieces = P
         active = free.nonzero().squeeze(1)
         P = len(active)
@@ -155,11 +167,24 @@ class Moves:
         ends = xp.zeros(P + 1, device=dev, dtype=xp.int32)
         ends[1:] = xp.bincount(of, minlength=P).cumsum(0)
         A = Y[row].contiguous()
+        share = None
         if self.order is not None:
             own = self.order.own(count)
             share = own + (1.0 - own) * size / (size + graph.k)
         del size
+        first, last = (ends[of], ends[of + 1]) if Y.is_cuda else (None, None)
+        return piece, row, row32, of, A, first, last, ends, center, radius, share, active, bold, total_pieces
 
+    @xp.no_grad()
+    def __call__(self, Y, vel, push, scales, count: float, rho: float, far: list[float], w_order: float) -> int:
+        graph, links, gen, N, dev = self.graph, self.links, self.gen, len(Y), Y.device
+        from . import _host
+        plan = self._plan(Y, count)
+        if plan is None:
+            return 0
+        piece, row, row32, of, A, first, last, ends, center, radius, share, active, bold, total_pieces = plan
+        del plan
+        n, P = len(row), len(active)
         now = [(0.0, 1.0)] * links.levels if scales is None else scales.now
         far = far or [0.0] * links.levels
         far_mass = sum(far)
@@ -194,7 +219,6 @@ class Moves:
                 del angle, target
             del center, radius, bold, active
             change = xp.empty((_TRIES, n), device=dev)
-            first, last = ends[of], ends[of + 1]
             _run(b"link_change", (Y, steps, row32, piece, *edges(graph), *table, weight, kept, width2, change),
                  (n, graph.k, *shape, P, float(rho)), 32 * n)
             push.prepare(Y, normalised=True)
@@ -202,9 +226,15 @@ class Moves:
             push.release()
             if scales is not None:
                 push.add_scales(Y, now, A, row, steps, of, first, last, change)
+            values = None
             if self.order is not None:
                 self.order.locate_patches(Y)
                 values = self.order.targets.trials(A, steps, of, row32, self.order.z, self.order.v)
+            if xp.native():
+                from ._native.motion import apply
+                weight = self.order.w_row if self.order is not None else 0.0
+                return apply(Y, vel, row32, of, ends, steps, has, change, values, share, weight, 0.5 * w_order)
+            if values is not None:
                 change.addcmul_(share[of], values.mul_(self.order.w_row), value=0.5 * w_order)
                 del values
         else:

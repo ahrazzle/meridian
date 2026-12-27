@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.26.0 — 2026-12-27
+
+### Added & Improved
+- **Full-epoch CUDA Graph capture/replay & device-resident force-balance clock (`src/meridian/_native/epochs.py`, `motion.py`, `direct.py`, `graph.py`):** Captures planar GPU optimization epochs into reusable CUDA graphs driven by a single-thread device-side controller (`Clock`) and exact warp-tiled `Direct` Cauchy repulsion below the FFT crossover (`N <= 24,725`), eliminating per-epoch host synchronization overhead while preserving exact schedule length, force weights, and convergence dynamics.
+- **Shared-memory warp Cholesky chart solve & deferred reference staging (`_place.py`, `_native/reference.py`, `queries.py`, `_map_tree.py`, `_ranks.py`, `_tickets.py`, `_patch_graph.py`):**
+  - Replaces per-thread local-memory Cholesky buffers with bank-conflict-free warp shared memory (`work[4][32][33]`), slashing L4 physical VRAM **2.94×–3.04×** (`676 → 230 MiB` on `10k × 50`, `918 → 302 MiB` on `2k × 4,096`).
+  - Adds lossless deferred GPU / exact float16-packed `Reference` storage with CUDA event synchronization (`_ready`), Morton-ordered `_SpatialRanks`, and sparse-matrix-free patch components/APSP (`_patch_graph.py`, `geodesic.py`), saving **9.78 GiB** host RAM (`27.2 → 17.4 GiB`, net **-8.0 GiB Total**) on H100 14.27M Atlas607.
+- **Matched GPU speedups & Total (`Host VmHWM + Peak Physical VRAM`) accounting (L4 & H100, zero PyTorch/NVRTC/cuBLAS):**
+  - L4 `10k × 50`: cold `fit()` 2.283 → **0.762 s** (2.99×), warm 3-rep median 1.154 → **0.378 s** (3.05×), repeat `transform(2.5k)` 19.74 → **8.47 ms** (2.33×), Total memory 1,101.0 → **521.9 MiB** (2.11× lower: 291.9 Host + 230.0 VRAM).
+  - L4 `2k × 4,096` Wide-D (zero `libcublas` even when `nvidia-cublas-cu12` is installed): cold `fit()` 2.283 → **0.646 s** (3.53×), warm 3-rep median 1.636 → **0.300 s** (5.46×), repeat `transform(500)` 178.1 → **22.9 ms** (7.77×), Total memory 1,381.3 → **630.4 MiB** (2.19× lower: 328.4 Host + 302.0 VRAM).
+  - L4 Open-20 (20 datasets × 3 seeds): mean wall drops 1.277 → **0.786 s** (1.62×), median dataset wall drops 1.073 → **0.529 s** (2.03×), with all 9 quality metrics within 0.00022 (6 of 9 rise: Trust@15 0.9823 → **0.9823**, Cont@15 0.9766 → **0.9766**, Global Sp 0.7857 → **0.7857**, DEMaP 0.7037 → **0.7039**, Purity@15 0.8713 → **0.8715**, ARI 0.4160 → **0.4162**; 0 duplicates).
+  - L4 `250k/250k` 50-D Gaussian: `fit()` 4.929 → **4.199 s** (1.17×), `transform()` 0.404 → **0.371 s** (1.09×), frozen `partial_fit()` 4.766 → **4.387 s** (1.09×), Total memory 1,544.7 → **1,474.1 MiB** (0/0 duplicates, 0.0 drift).
+  - H100 `1.3M` Mouse Brain: cold `fit()` 5.941 → **4.721 s** (1.26×), warm 3-rep median 4.964 → **4.367 s** (1.14×), Total memory 4,626.3 → **4,478.8 MiB** (Host 1,783 → **1,258 MiB**).
+  - H100 `14.27M × 307` Atlas607: `fit()` 73.63 → **64.94 s** (1.13×, -8.69 s), Total memory 48,185.5 → **40,003.0 MiB** (**-7.99 GiB Total**).
+  - H100 Real Open-10 (3 warm repeats each): mean 0.717 → **0.561 s** (1.28×), median 0.688 → **0.499 s** (1.38×), cohorts ≤10k **2.02×–2.41× faster** (`coil20_pca50` 0.338 → **0.140 s**, `zeisel2015_cortex` 0.396 → **0.165 s**, `tian2019_sc_10x_5cl` 0.420 → **0.188 s**).
+- **Correctness, lifecycle & memory hardening:**
+  - Fixed `Direct.__call__` `renew=False` first-call initialization (`z = [Z0, Z0]`), added CUDA `Event` synchronization on deferred `Reference.buffer`, immediate `Device.trim()` when the last live GPU tensor dies, fine-mesh + cell-table VRAM shrink-back in `CauchyRepulsion2D._set_mesh`/`_set_box`, exception-safe `finish()` & `_capture()` teardown, and `isinstance(a, View)` / stream-bound `cublas` guards.
+
+### Trade-offs & Verification
+- **Honest trade-offs:** L4 `10k` frozen `partial_fit(1k)` runs slower (0.187 → 0.467 s) due to single-batch chart setup, H100 `davie2018_drosophila_brain57k` is flat (1.013 → 1.019 s), H100 Brain and 14.27M Atlas resident staging uses +378/+1,830 MiB more VRAM while saving 526/10,013 MiB Host RAM (net -148/-8,183 MiB Total saved), and Open-20 R@1/R@15/Centroid Sp shift by ≤0.00022 within GPU atomic jitter.
+- **Verification:** All 44/44 L4 GPU test files pass with 0 failures (`test_cuda_epochs.py` 11/11 in 2.1 s zero-torch/zero-NVRTC); clean-venv `sdist[dev]` zero-`torch` `pytest -q tests` passes 73/73 (134 GPU/torch skipped, 0 failed); `numba==0.60.0` AVX-512 `test_host_arrays.py` passes 61/61; exact 0.0 `T=1/4/8` CPU determinism and bit-exact 8-core CPU `10k` parity vs. 0.25.0 verified; `abi3audit --strict`, `twine check --strict`, 8-arch cubin build (56.8 s), unmodified Locked Tier-1 Foundry (`--full` on CPU and CUDA: 7.88 s!), all 5 mandatory null classes (0 false unrolls), and open non-derived constants unchanged at 9 (`docs/design-constants.md`).
+
 ## 0.25.0 — 2026-12-26
 
 ### Added & Improved

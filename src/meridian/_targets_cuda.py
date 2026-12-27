@@ -16,7 +16,8 @@ extern "C" __global__ void patch_pull(const float2* __restrict__ Y, const float4
     const unsigned char* __restrict__ code, const long long* __restrict__ base,
     const int* __restrict__ comp_row, const int* __restrict__ first,
     const float* __restrict__ decode, const float* __restrict__ fit, const float* __restrict__ weight,
-    float* __restrict__ out, double* __restrict__ sums, const int N, const float b2, const float root, int parts, int nc) {
+    float* __restrict__ out, double* __restrict__ sums, const float* slots, const int N, const float b2, const float initial, int parts, int nc) {
+    const float root = slots ? slots[2] : initial;
     const long long i = (long long)blockIdx.x * 256 + threadIdx.x;
     const unsigned mask = __ballot_sync(0xffffffffu, i < N);
     if (i >= N) return;
@@ -208,7 +209,8 @@ class PatchTargets:
         def radius(x):
             if xp.native() and x.is_cuda and x.dtype == xp.float32:
                 from ._native.products import center_distances
-                return center_distances(x, zc, x.square().sum(1), z2, kind="target")
+                from ._native.reduce import square_sum
+                return center_distances(x, zc, square_sum(x, x.dtype), z2, kind="target")
             if _distance is not None:
                 return _distance(x, zc, z2, root=True)
             return xp.addmm(z2, x, zc.T, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).clamp_min_(0.0).sqrt_()
@@ -304,7 +306,7 @@ class PatchTargets:
         return encode(dist, step, row, patch, qn, n_row, used, lv["pt_w"], _BINS, _WARP)
 
     @xp.no_grad()
-    def __call__(self, Y: xp.Tensor, Z: xp.Tensor, var: xp.Tensor, out: xp.Tensor) -> xp.Tensor:
+    def __call__(self, Y: xp.Tensor, Z: xp.Tensor, var: xp.Tensor, out: xp.Tensor, *, slots=None) -> xp.Tensor:
         for lv in self.levels:
             if not lv["fresh"]:
                 # The first pass estimates the regression and discards
@@ -312,7 +314,7 @@ class PatchTargets:
                 self._pass(lv, Y, Z, var, out.zero_())
         out.zero_()
         for lv in self.levels:
-            self._pass(lv, Y, Z, var, out, self.root)
+            self._pass(lv, Y, Z, var, out, self.root, slots)
         self.root = 1.0
         return out
 
@@ -350,7 +352,7 @@ class PatchTargets:
                 break
         return out
 
-    def _pass(self, lv, Y, Z, var, out, root: float = 1.0) -> None:
+    def _pass(self, lv, Y, Z, var, out, root: float = 1.0, slots=None) -> None:
         nc = lv["nc"]
         if self.is_cuda:
             whole = lv["row"] is None
@@ -358,7 +360,7 @@ class PatchTargets:
             sums = xp.zeros((parts, nc, 4), device=Y.device, dtype=xp.float64)
             patch = xp.cat((Z, var[:, None], lv["q"][:, None]), 1)[lv["member"]].float().contiguous()
             table = tuple(lv[key] for key in ("code", "base", "row", "first", "decode", "fit", "weight"))
-            if not _launch_ex(_SRC, b"patch_pull", (Y, patch, *table, out, sums), (self.N, self.b2, root, parts, nc),
+            if not _launch_ex(_SRC, b"patch_pull", (Y, patch, *table, out, sums, slots), (self.N, self.b2, root, parts, nc),
                               (self.N + 255) // 256, 256, fast_math=True):
                 raise RuntimeError("CUDA kernel launch failed")
             total = sums.sum(0)

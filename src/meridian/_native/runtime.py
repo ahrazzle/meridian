@@ -215,8 +215,13 @@ def prepare(dev):
     """
     if dev.prepared:
         return
-    from .kernels import startup_units
+    from .kernels import complete, startup_units
 
+    # The archive is the cache. Read the specific immutable image only
+    # when CUDA needs it; do not retain an extra copy of the whole wheel.
+    if complete(dev.arch):
+        dev.prepared = True
+        return
     with _compile_lock:
         images = _images.get(dev.arch)
         if images is None:

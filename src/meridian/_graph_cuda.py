@@ -136,6 +136,25 @@ extern "C" __global__ void attract(const float2* __restrict__ Y, const int* __re
 # Fit already compiles this unit for its exact arithmetic. Do not ask for the
 # query kernels a second time when compiling attraction with fast math.
 _SEARCH = _SRC + _SCAN + r"""
+// Same signed low and high words and sum modulo 2^64 as the dense
+// expression. This is only a fingerprint; equal keys are always
+// checked against the original rows before any duplicate is merged.
+extern "C" __global__ void fingerprint(const float* X, const long long* a,
+        const long long* b, unsigned long long* key, int n, int d) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (row >= n) return;
+    int lane = threadIdx.x % 32;
+    unsigned long long h = 0;
+    for (long long j=lane; j<d; j+=32) {
+        float x = X[(long long)row*d+j];
+        int bits = __float_as_int(x == 0.f ? 0.f : x);
+        unsigned long long t = (unsigned long long)bits * (unsigned long long)a[j];
+        h += (t ^ (unsigned long long)((long long)t >> 32)) * (unsigned long long)b[j];
+    }
+    for (int s=16; s; s>>=1) h += __shfl_down_sync(0xffffffffu,h,s);
+    if (!lane) key[row] = h;
+}
+
 // Root indices only decrease. A successful compare-and-swap links two
 // components; otherwise retry from the now smaller root. A shorter path
 // found concurrently is always in the same component.
@@ -180,6 +199,35 @@ extern "C" __global__ void mutual(const int* nb, const long long* patch,
         if (link) ends[offset+__popc(mask&((1u<<lane)-1))]=make_int2(i,j);
     }
 }
+// All-pairs geodesics on a symmetric nonnegative graph. One block
+// owns a source. The old layer remains immutable until every vertex
+// has visited every incoming edge. After n-1 layers every simple path
+// has been visited; a fixed point terminates sooner, even on isolates.
+extern "C" __global__ void paths(const int* ptr, const int* col,
+        const double* lengths, double* out, int n) {
+    extern __shared__ double layers[];
+    double* current = layers;
+    double* next = current + n;
+    int source = blockIdx.x;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        current[i] = i == source ? 0. : __longlong_as_double(0x7ff0000000000000LL);
+    __syncthreads();
+    for (int step = 1; step < n; ++step) {
+        int changed = 0;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            double best = current[i];
+            for (int e = ptr[i]; e < ptr[i + 1]; ++e)
+                best = fmin(best, current[col[e]] + lengths[e]);
+            next[i] = best;
+            changed |= best < current[i];
+        }
+        if (!__syncthreads_or(changed)) break;
+        double* temp = current; current = next; next = temp;
+    }
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        out[source * n + i] = current[i];
+}
+
 extern "C" __global__ void roots(int* parent, int* out, int n) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i<n) out[i]=find_root(parent,i);
@@ -207,12 +255,15 @@ def _squared_distances(X: xp.Tensor, C: xp.Tensor):
     if X.device.type == "cpu":
         from ._host.ops import center_distances as _distance
     for a in range(0, len(X), step):
-        x = X[a:a + step].double()
-        if xp.native() and x.is_cuda:
+        x = X[a:a + step]
+        if xp.native() and x.is_cuda and x.dtype in (xp.float32, xp.float64):
             from ._native.products import center_distances
+            from ._native.reduce import square_sum
 
-            yield a, center_distances(x, C64, x.square().sum(1), c2)
-        elif _distance is None:
+            yield a, center_distances(x, C64, square_sum(x, xp.float64), c2)
+            continue
+        x = x.double()
+        if _distance is None:
             yield a, xp.addmm(c2, x, C64.T, alpha=-2.0).add_(x.square().sum(1, keepdim=True)).float()
         else:
             yield a, _distance(x, C64, c2)
@@ -239,8 +290,13 @@ def distinct_rows(X: xp.Tensor) -> tuple[xp.Tensor, xp.Tensor] | tuple[None, Non
     step = max(1, (1 << 25) // X.shape[1])
     key = xp.empty(N, device=dev, dtype=xp.int64)
     for i in range(0, N, step):
-        v = (X[i:i + step] + 0.0).view(xp.int32).long() * a                          # the bits of every value; -0 + 0 = 0
-        key[i:i + step] = ((v ^ (v >> 32)) * b).sum(1)
+        tile = X[i:i + step]
+        if xp.native() and tile.is_cuda and tile.dtype == xp.float32:
+            args = tile.contiguous(), a, b, key[i:], len(tile), X.shape[1]
+            tile.gpu.launch(_SEARCH, "fingerprint", args, (len(tile)+7)//8)
+        else:
+            v = (tile + 0.0).view(xp.int32).long() * a                                  # the bits of every value; -0 + 0 = 0
+            key[i:i + step] = ((v ^ (v >> 32)) * b).sum(1)
     copy_of = xp.unique(key, return_inverse=True)[1]
     del key
     row = xp.arange(N, device=dev)
@@ -366,6 +422,11 @@ class ListSearch:
     def __call__(self, Q: xp.Tensor, k: int) -> tuple[xp.Tensor, xp.Tensor]:
         """(ids, distances) of the k nearest rows of every query, nearest first."""
         M, dev = len(Q), Q.device
+        if Q.is_cuda and xp.native() and self.probes == len(self.centers) and M >= 16:
+            from ._screen import complete
+            ids = complete(self, Q, k)
+            if ids is not None:
+                return nearest_first(Q, self.X, ids.sort(dim=1).values, k)
         tab, ordinary = _query_lists(Q, self.centers, self.probes)
         far = (~ordinary).nonzero().flatten()
         if len(far):

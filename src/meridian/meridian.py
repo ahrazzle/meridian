@@ -26,6 +26,7 @@ from ._macro import macro_target, pair_scale
 from ._metrics import (
     _center_rows,
     _is_backed_dataset,
+    _is_sparse,
     _materialize_backed,
     _validate_real_dtype,
     normalize_chunk_torch,
@@ -1040,8 +1041,6 @@ class MERIDIAN:
 
     @xp.entry
     def fit(self, X) -> "MERIDIAN":
-        from scipy import sparse
-
         metric = validate_metric(getattr(self, "metric", "euclidean"))
         self.fit_backend_ = "native" if xp.native() else ("native" if self._every_row_device().type == "cuda" else "cpu")
         self.fit_route_ = {"rows": "all", "reason": None}
@@ -1049,7 +1048,7 @@ class MERIDIAN:
             return self._fit_reference(X, atlas=False)
 
         is_backed = _is_backed_dataset(X)
-        if sparse.issparse(X) or is_backed:
+        if _is_sparse(X) or is_backed:
             if len(X.shape) != 2:
                 raise ValueError(f"Expected 2D sparse matrix (N, D), got shape {X.shape}")
         else:
@@ -1224,14 +1223,13 @@ class MERIDIAN:
         pages=None,
     ):
         """start: with all_rows, the map to start from; X_arr then holds rows as transform() prepares them, and n_epochs is the length of the whole run."""
-        from scipy import sparse
-
         self._is_atlas = atlas
         self.has_latent_structure_ = True
         out_dim = int(getattr(self, "n_components", 2))
         metric = getattr(self, "metric", "euclidean")
         dev = self._every_row_device() if all_rows else get_device(self.device_str)
         knn_valid = None
+        rebuild = False
         is_cuda = dev.type == "cuda"
         mass_pt_t: xp.Tensor | None = None
         if sample_weights is not None:
@@ -1277,11 +1275,11 @@ class MERIDIAN:
             knn_dists_loc = knn_dists
         else:
             # Chunked float64 statistics + single float32 device/host buffer (6x lower RAM/VRAM on wide dense & sparse CSR!)
-            is_sp = sparse.issparse(X_arr)
+            is_sp = _is_sparse(X_arr)
             is_backed_x = _is_backed_dataset(X_arr)
             if is_sp or is_backed_x:
                 N, D = int(X_arr.shape[0]), int(X_arr.shape[1])
-                X_src = X_arr.tocsr() if (is_sp and not sparse.isspmatrix_csr(X_arr)) else X_arr
+                X_src = X_arr.tocsr() if is_sp else X_arr
             else:
                 X_src = np.asarray(X_arr)
                 if X_src.ndim != 2:
@@ -1299,14 +1297,17 @@ class MERIDIAN:
                     X_t = Rows(pages, (N, D))
                     X_t.source.host.copy_(xp.as_tensor(X_src, dtype=xp.float32))
             elif is_cuda and not is_sp and not is_backed_x:
-                X_t = None
+                staged = None
                 if pages is None and all_rows and metric == "euclidean" and x_mean_override is None and x_scale_override is None:
-                    from ._affine import AffineRows, pack_rows
-                    from ._screen import screen_fast
-                    if screen_fast(N, D, dev):
-                        X_t = pack_rows(X_src, dev)
-                if X_t is not None:
-                    self._x_mean, self._x_scale = X_t.shift.cpu().numpy().astype(np.float64), X_t.scale
+                    from ._affine import stage_rows
+                    from ._screen import supported
+                    if supported(N, D, dev):
+                        staged = stage_rows(X_src, dev)
+                if staged is not None:
+                    rebuild = True
+                    X_t, shift, self._x_scale = staged
+                    self._x_mean = shift.cpu().numpy().astype(np.float64)
+                    del staged, shift
                 else:
                     # Chunked on-GPU float64 centering -> 65x faster than CPU NumPy AND <=128 MB transient VRAM!
                     step_n = max(512, (1 << 24) // max(D, 1))
@@ -1512,9 +1513,9 @@ class MERIDIAN:
                     straight = xp.cdist(macro_centroids.double(), macro_centroids.double()).fill_diagonal_(1.0).clamp_min(1e-30)
                     stretch = xp.nan_to_num(D_macro.double() / straight, posinf=1e6).clamp_(1.0, 1e6).fill_diagonal_(1.0)
                 if links is None or stretch is not None:
+                    if pages is not None and links is not None and links.levels:
+                        pages.drop(links.to)
                     links = FarLinks(X_t, row_list, k_eff, seed=self.seed, patch=macro_assign, stretch=stretch, defer_reverse=True)
-                    if is_cuda and links.levels:
-                        links.to = links.to.cpu()
 
         self.alpha_geo_ = float(alpha_geo)
         self.geodesic_diag_ = geo_diag
@@ -1638,8 +1639,6 @@ class MERIDIAN:
                 between = graph.patch_weights(lm_idx[:, 0], M_macro, keep=True)
                 if is_cuda:
                     del knn_idx
-                    if pages is None:
-                        graph.p = graph.p.cpu()
                 levels = spectral_component_partition(None, None, None, lm_idx, N, M_macro, k_knn=k_eff, out_dim=out_dim, patch_w=between)
                 # A group is torn under a kernel wider than itself: the first kernel stays one level of links, a factor 4, below the typical one. The patches of a
                 # finished map keep their arrangement.
@@ -1806,30 +1805,45 @@ class MERIDIAN:
                     pages.finish(X_t.source)
                 elif is_cuda:
                     from ._affine import AffineRows, materialize
-                    from ._edge_storage import compress
-                    compact = isinstance(X_t, AffineRows)
-                    ref_src_rows = (row_of if first is None else first[row_of]).to(xp.int32).cpu()
-                    saved = (X_src, ref_src_rows.numpy(), X_t.shift.cpu().numpy(), X_t.scale) if compact else X_t.cpu()
-                    aside = [saved, row_of.cpu(), None if copy_of is None else copy_of.cpu()]                    # not needed on the device until the map is done
-                    del saved, X_t, row_of, row_list, first, copy_of, macro_assign, pop_state
-                    near = graph.idx[:, ranks].cpu()                                     # before the graph is packed
-                    graph.p = graph.p.to(dev)
-                    graph.symmetrise()
-                    graph.p = None
-                    graph.held()
-                    compress(graph)
-                    if links.levels:
-                        links.to = links.to.to(dev)
-                        links._reverse()
-                        links.compact()
-                    with materialize(aside[0]) as ready:
+                    from ._edge_storage import compress, rank_columns
+                    from ._screen import supported
+                    if (xp.native() and self._n_probe_eff == len(ivf_centroids)
+                            and xp.is_tensor(X_t) and X_t.is_contiguous()
+                            and supported(*X_t.shape, dev)):
+                        # With every list probed, projection uses this exact
+                        # layout. Do not transfer the rows twice.
+                        from ._native.reference import Reference
+                        saved = Reference(X_t)
+                        rebuild = False
+                    elif xp.native() and isinstance(X_t, AffineRows) and X_t.index is None:
+                        # Every raw entry has already round-tripped through
+                        # half exactly, and the list order is now physical.
+                        from ._native.reference import Reference
+                        saved = Reference(X_t.raw.cpu().numpy(), self._x_mean, self._x_scale)
+                        rebuild = False
+                    elif rebuild:
+                        # Same double shift, reciprocal and rounding. Build the
+                        # checkpoint in parallel, never reread a backed source.
+                        ref_src_rows = (row_of if first is None else first[row_of]).to(xp.int32).cpu()
+                        saved = X_src, ref_src_rows.numpy(), self._x_mean, self._x_scale
+                    else:
+                        saved = X_t.cpu()
+                    del X_t, row_list, first, macro_assign, pop_state
+                    aside = None
+                    with materialize(saved) as ready:
+                        graph.symmetrise()
+                        graph.p = None
+                        graph.held()
+                        compress(graph)
+                        if links.levels:
+                            links._reverse()
+                            links.compact()
                         Y = optimize_all_rows(Y, graph, links, **how)
+                        near = rank_columns(graph, ranks)
                         del how, graph, links
-                        Y = ascend(Y, near.to(dev), k_eff, known, n_total if n_epochs is None else n_epochs)
-                        if compact:
-                            aside[0] = xp.from_numpy(ready.result())
-                    del ready, near
-                    row_of, copy_of = (t if t is None else t.to(dev) for t in aside[1:])
+                        Y = ascend(Y, near, k_eff, known, n_total if n_epochs is None else n_epochs)
+                        reference = xp.from_numpy(ready.result()) if rebuild else saved
+                    del ready, near, saved
                 else:
                     # Dense source rows are already resident. Materialize
                     # their normalized copy after the forces, using the same
@@ -2052,7 +2066,12 @@ class MERIDIAN:
             warnings.warn(f"Query chunk ({q_stream:,} of {n_queries:,} rows) needs about {(q_bytes + 3e8) / 2**30:.1f} GB of GPU memory, {free / 2**30:.1f} GB are free; "
                           "placing new rows on the CPU.", RuntimeWarning, stacklevel=4)
             return xp.device("cpu")
-        need = N * (4 * D + 110) + q_bytes + 3e8
+        copy_width = 4 * D
+        if xp.native():
+            from ._native.reference import resident
+            if resident(self._X_ref, dev) is not None:
+                copy_width = 0
+        need = N * (copy_width + 110) + q_bytes + 3e8
         if need <= free:
             return dev
         warnings.warn(f"The {N:,} reference rows need about {need / 2**30:.1f} GB of GPU memory, {free / 2**30:.1f} GB are free; "
@@ -2075,7 +2094,21 @@ class MERIDIAN:
             sr = xp.migrate(sr).to(dev)
         if getattr(self, "_every_row", False) and dev.type == "cuda":
             from ._list_search import transfer_reference
-            reference = transfer_reference(self._X_ref, dev)
+            from ._screen import supported
+            # A full product consumes rows. Selected lists consume
+            # columns. Never transpose a complete matrix just to undo it.
+            dense = (xp.native() and self._n_probe_eff >= len(self._ivf_centroids)
+                     and supported(*self._X_ref.shape, dev))
+            if dense:
+                from ._native.reference import resident
+                reference = resident(self._X_ref, dev)
+                if reference is None:
+                    from ._native.reference import unpack_into
+                    reference = xp.empty(self._X_ref.shape, device=dev, dtype=xp.float32)
+                    if not unpack_into(self._X_ref, reference):
+                        reference.copy_(self._X_ref)
+            else:
+                reference = transfer_reference(self._X_ref, dev)
         else:
             reference = None if self._X_ref is None else self._X_ref.to(dev)
         st = {
@@ -2118,8 +2151,6 @@ class MERIDIAN:
         chunk_size: int = 4096,
     ) -> dict[str, np.ndarray]:
         """Zero-drift online local-mode projection, calibrated novelty, and distortion diagnostics."""
-        from scipy import sparse
-
         if n_newton < 0 or chunk_size < 1:
             raise ValueError("Expected nonnegative n_newton and positive chunk_size")
         metric = getattr(self, "metric", "euclidean")
@@ -2136,7 +2167,7 @@ class MERIDIAN:
                                         return_diagnostics, chunk_size=chunk_size, q_valid=q_valid)
             return {name: value.cpu().numpy() for name, value in out.items()}
 
-        is_sp = sparse.issparse(X_new)
+        is_sp = _is_sparse(X_new)
         is_backed = _is_backed_dataset(X_new)
         if not getattr(self, "has_latent_structure_", True):
             shp = X_new.shape if (is_sp or is_backed) else np.asarray(X_new).shape
@@ -2171,7 +2202,7 @@ class MERIDIAN:
                     compute_ift=compute_ift,
                     diagnostics=return_diagnostics,
                 )
-            X_src = X_new.tocsr() if (is_sp and not sparse.isspmatrix_csr(X_new)) else X_new
+            X_src = X_new.tocsr() if is_sp else X_new
             M, D = int(X_src.shape[0]), int(X_src.shape[1])
         else:
             X_src = np.asarray(X_new)

@@ -18,7 +18,8 @@ constexpr int THREADS=256;
 constexpr int PIECE=BLOCK_SIZE;
 using Slot = SLOT_TYPE;
 extern "C" __global__ void from_patches(const float* const patch,const int* const ix,const float* const B,float* out,
-        int n,int k,int d,float w1,float w2){
+        const float* slots,int n,int k,int d,float w1,float w2){
+    if(slots){ w1=slots[0];w2=slots[1]; }
     long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=n)return;
     for(int j=0;j<d;++j){
@@ -107,8 +108,8 @@ class Projection:
     def total(self, x):
         return self._reduce(x, 2)[:, 0]
 
-    def spread(self, patch, out, kept, share):
-        tensors = patch.contiguous(), self.idx, self.B, out
+    def spread(self, patch, out, kept, share, slots=None):
+        tensors = patch.contiguous(), self.idx, self.B, out, slots
         args = len(out), self.k, patch.numel() // self.patch_count, float(kept), float(share)
         if not _launch_ex(self.source, b"from_patches", tensors, args, (len(out)+255)//256, 256):
             raise RuntimeError("CUDA kernel launch failed")

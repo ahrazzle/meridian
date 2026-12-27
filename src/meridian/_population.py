@@ -501,11 +501,6 @@ def _fiedler_cheeger_split(Wa: np.ndarray, da: np.ndarray, *, det: bool = False)
         ev_t, evec_t = det_eigh(xp.as_tensor(Lsym, dtype=xp.float64))
         lam2 = max(0.0, float(ev_t[1].item()))
         v1 = evec_t[:, 1].numpy()
-    elif len(da) >= 32:
-        from scipy.linalg import eigh as sp_eigh
-        ev, evec = sp_eigh(Lsym, subset_by_index=[1, 1], driver="evr")
-        lam2 = max(0.0, float(ev[0]))
-        v1 = evec[:, 0]
     else:
         ev, evec = np.linalg.eigh(Lsym)
         lam2 = max(0.0, float(ev[1]))
@@ -552,8 +547,7 @@ def spectral_component_partition(
     sqrt(R_c / R_pool) matching |dA / dY| ~ R^(-1/2). Isolated zero-degree patches
     receive label -1 in sub-levels. At most _MAX_BLEND_DEPTHS levels are emitted.
     """
-    from scipy.sparse import csr_matrix
-    from scipy.sparse.csgraph import connected_components
+    from ._patch_graph import components
     full_level = [{"n_comp": 1, "cp": None, "cl": None, "comp_w": None, "pt_w": None}]
     if N == 0 or L == 0 or (patch_w is None and edge_src.numel() == 0):
         return full_level
@@ -606,7 +600,7 @@ def spectral_component_partition(
         return [{"n_comp": 0, "cp": cp_t, "cl": cl_t, "comp_w": None, "pt_w": None}]
     if len(act) < _MIN_SPLIT_PATCHES or scale_mult <= 0.0:
         # Still run exact connected components on tiny graphs (e.g. 2 disconnected pairs of 2 patches)
-        nc_s, lab_s = connected_components(csr_matrix(W[np.ix_(act, act)] > 0.0), directed=False)
+        nc_s, lab_s = components(len(act), *np.nonzero(np.triu(W[np.ix_(act, act)] > 0.0, 1)))
         if nc_s <= 1:
             return full_level
         cl_np = np.full((L,), -1, dtype=np.int32)
@@ -638,7 +632,7 @@ def spectral_component_partition(
         if len(na) == 0:
             return
         Wa = W[np.ix_(na, na)]
-        nc_s, lab_s = connected_components(csr_matrix(Wa > 0.0), directed=False)
+        nc_s, lab_s = components(len(na), *np.nonzero(np.triu(Wa > 0.0, 1)))
         if nc_s > 1:
             # Disconnected components split at the same depth (zero extra buffer) and still recurse internally for weak bridges!
             for ci in range(nc_s):

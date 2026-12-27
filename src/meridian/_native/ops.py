@@ -95,7 +95,7 @@ def calculate(op, *args, out=None, extra=1.0):
     n_args = len(args)
     if n_args == 1:
         a = args[0]
-        if type(a) is View and a.gpu is not None:
+        if isinstance(a, View) and a.gpu is not None:
             mode = _F4 if (op in _FLOAT and a.dtype.kind not in "fc") else a.dtype
             dtype = _BOOL if op in _COMP else mode
             if out is None:
@@ -110,7 +110,7 @@ def calculate(op, *args, out=None, extra=1.0):
     elif n_args == 2:
         a, b = args
         ta, tb = type(a), type(b)
-        if ta is View and a.gpu is not None:
+        if isinstance(a, View) and a.gpu is not None:
             if (tb is float or tb is int) and a.dtype.kind == "f":
                 mode = a.dtype
                 dtype = _BOOL if op in _COMP else mode

@@ -71,36 +71,47 @@ template<class T,int W> __device__ __forceinline__ void group(Ref data,const I *
 // Norms use the same lane order as sums, but a fused square and
 // accumulation in the requested precision. Round the square root once,
 // never on a partial sum or on rounded higher-precision products.
-template<bool norm, class T> __device__ __forceinline__ T update(T acc, T x){
+// A squared sum rounds each product *before* accumulation. This is
+// distinct from a vector norm, which permits fused multiply-add.
+__device__ __forceinline__ float square_rn(float a){return __fmul_rn(a,a);}
+__device__ __forceinline__ double square_rn(double a){return __dmul_rn(a,a);}
+template<bool norm,bool square,bool centered,class T,class Input>
+__device__ __forceinline__ T update(T acc, const Input* src, I i, const double* mean, int d){
+    T x=src[i];
+    if(centered)x-=mean[i%d];
+    if(square)return acc+square_rn(x);
     return norm ? acc+x*x : acc+x;
 }
-template<bool norm, class T> __device__ __forceinline__ void totals(const T* in,T* out,I rows,I n,I inner,
-                                                         int w,int h,int parts,int vec,int merge,double scale){
+template<bool norm,bool square=false,bool centered=false,class Input,class T>
+__device__ __forceinline__ void totals(const Input* in,T* out,I rows,I n,I inner,
+                                                         int w,int h,int parts,int vec,int merge,double scale,
+                                                         const double* mean=nullptr,int d=0){
     int size=w*h, lane=threadIdx.x%size;
     I dst=((I)blockIdx.x*blockDim.x+threadIdx.x)/size;
     I row=dst/parts;
     I start=lane+(dst%parts)*size, stride=(I)parts*size;
     T a[4]={};
     if(row<rows){
-        const T* x=in+(row/inner)*inner*n+row%inner;
+        const Input* x=in+(row/inner)*inner*n+row%inner;
         if(merge){
             for(I i=lane;i<n;i+=size)a[0]+=x[i];
         }else if(vec){
             // Lane positions in the first aligned word include the gap
             // before x. A short last word goes into accumulator zero.
-            int shift=(U(x)/sizeof(T))%4;
+            // The original elementwise square wrote an aligned temporary.
+            int shift=square || sizeof(Input)!=sizeof(T) ? (row*n)%4 : (U(x)/sizeof(T))%4;
             int head=shift?4-shift:0;
-            if(shift && start>=shift && start<4)a[0]=update<norm>(T(0),x[start-shift]);
+            if(shift && start>=shift && start<4)a[0]=update<norm,square,centered>(T(0),x,start-shift,mean,d);
             I tail=head+(n-head)/4*4;
             for(I i=head+start*4;i<tail;i+=4*stride){
                 #pragma unroll
-                for(int q=0;q<4;q++)a[q]=update<norm>(a[q],x[i+q]);
+                for(int q=0;q<4;q++)a[q]=update<norm,square,centered>(a[q],x,i+q,mean,d);
             }
-            if(tail+start<n)a[0]=update<norm>(a[0],x[tail+start]);
+            if(tail+start<n)a[0]=update<norm,square,centered>(a[0],x,tail+start,mean,d);
         }else{
             for(I i=start;i<n;i+=4*stride){
                 #pragma unroll
-                for(int q=0;q<4;q++)if(i+q*stride<n)a[q]=update<norm>(a[q],x[(i+q*stride)*inner]);
+                for(int q=0;q<4;q++)if(i+q*stride<n)a[q]=update<norm,square,centered>(a[q],x,(i+q*stride)*inner,mean,d);
             }
         }
     }
@@ -124,6 +135,16 @@ template<bool norm, class T> __device__ __forceinline__ void totals(const T* in,
 #define TOTAL(name,T,norm) extern "C" __global__ void name(const T* a,T* b,I rows,I n,I inner,int w,int h,int parts,int vec,int merge,double scale){totals<norm>(a,b,rows,n,inner,w,h,parts,vec,merge,scale);}
 TOTAL(total_s,float,false) TOTAL(total_d,double,false)
 TOTAL(norm_s,float,true) TOTAL(norm_d,double,true)
+#define SQUARE(name,I1,T) extern "C" __global__ void name(const I1* a,T* b,I rows,I n,I inner,int w,int h,int parts,int vec,int merge,double scale){totals<false,true>(a,b,rows,n,inner,w,h,parts,vec,merge,scale);}
+SQUARE(square_s,float,float) SQUARE(square_d,double,double) SQUARE(square_sd,float,double)
+extern "C" __global__ void wide_sum(const float* a,double* b,I rows,I n,I inner,int w,int h,
+        int parts,int vec,int merge,double scale){
+    totals<false>(a,b,rows,n,inner,w,h,parts,vec,merge,scale);
+}
+extern "C" __global__ void variance_sum(const float* a,double* b,I rows,I n,I inner,int w,int h,
+        int parts,int vec,int merge,double scale,const double* mean,int d){
+    totals<false,true,true>(a,b,rows,n,inner,w,h,parts,vec,merge,scale,mean,d);
+}
 GROUP(i,I,4) GROUP(i,I,8) GROUP(i,I,32) GROUP(i,I,256)
 GROUP(f,double,4) GROUP(f,double,8) GROUP(f,double,32) GROUP(f,double,256)
 """
@@ -170,7 +191,7 @@ def sum_tile(rows, n, contiguous=True, outputs=1):
     return min(pow2(a), budget // height), height, vec
 
 
-def _totals(x, y, rows, n, inner, kind):
+def _totals(x, y, rows, n, inner, kind, center=None):
     """Reference reduction-tree dimensions, not a numerical tolerance.
 
     Four neighboring loads per thread or four adjacent outputs, at most
@@ -179,14 +200,18 @@ def _totals(x, y, rows, n, inner, kind):
     """
     import ctypes
 
-    if x.dtype not in (np.float32, np.float64) or x.dtype != y.dtype:
+    if x.dtype not in (np.float32, np.float64):
+        return False
+    if x.dtype != y.dtype and not (kind in ("square", "widen", "scatter")
+                                  and x.dtype == np.float32 and y.dtype == np.float64):
         return False
 
     def ceil_div(n, m):
         return (n + m - 1) // m
 
     contiguous = inner == 1
-    outputs = 1 if contiguous else math.gcd(inner, x.data_ptr() // x.element_size(), 4)
+    offset = 0 if kind in ("widen", "scatter", "square") else x.data_ptr() // x.element_size()
+    outputs = 1 if contiguous else math.gcd(inner, offset, 4)
     width, height, vec = sum_tile(rows, n, contiguous, outputs)
     w = width if contiguous else 1
     split = ceil_div(n, w) >= min(height * 16, 256)
@@ -198,18 +223,55 @@ def _totals(x, y, rows, n, inner, kind):
     if split and demand >= 256 and grid <= target:
         parts = min(max(ceil_div(target, grid), ceil_div(demand, 256)), ceil_div(demand, 16))
     block = max(32, width * height)
-    name = ("norm" if kind == "norm" else "total") + ("_s" if x.dtype == np.float32 else "_d")
+    suffix = "_s" if y.dtype == np.float32 else "_d"
+    name = ("norm" if kind == "norm" else "total") + suffix
     scale = float(x.dtype.type(rows) / x.dtype.type(n * rows)) if kind == "mean" else 1.0
-    buf = x.new_empty((rows, parts)) if parts > 1 else y
+    buf = y.new_empty((rows, parts)) if parts > 1 else y
 
     def run(src, dest, size, inc, count, aligned, merge, weight):
         args = src, dest, I(rows), I(size), I(inc), w, h, count, aligned, merge, ctypes.c_double(weight)
-        x.gpu.launch(_REDUCE, name, args, ceil_div(rows * count * w * h, block), block)
+        kernel = name
+        if kind == "square" and not merge:
+            kernel = "square" + ("_sd" if src.dtype != dest.dtype else suffix)
+        elif kind == "widen" and not merge:
+            kernel = "wide_sum"
+        elif kind == "scatter" and not merge:
+            kernel = "variance_sum"
+            args = *args, center, len(center)
+        x.gpu.launch(_REDUCE, kernel, args, ceil_div(rows * count * w * h, block), block)
 
     run(x, buf, n, inner, parts, vec, 0, 1.0 if parts > 1 else scale)
     if parts > 1:
         run(buf, y, parts, 1, 1, 0, 1, scale)
     return True
+
+
+def moments(x, center=None):
+    """Column sums, then the total centered square sum, of a raw float tile."""
+    n, d = x.shape
+    if not x.is_cuda or x.dtype != np.float32 or not x.is_contiguous() or not n or not d:
+        raise ValueError("Expected a contiguous device matrix of observations")
+    if center is None:
+        out = x.new_empty(d, dtype=np.float64)
+        _totals(x, out, d, n, d, "widen")
+    else:
+        if (center.shape != (d,) or center.gpu is not x.gpu or not center.is_contiguous()
+                or center.dtype != np.float64):
+            raise ValueError("Expected the mean of each feature in double precision")
+        out = x.new_empty((), dtype=np.float64)
+        _totals(x, out, 1, n*d, 1, "scatter", center)
+    return out
+
+
+def square_sum(x, dtype):
+    """x.to(dtype).square().sum(1) without either matrix-sized copy."""
+    n, d = x.shape
+    if not x.is_cuda or not n or not d:
+        return x.to(dtype).square().sum(1)
+    y = x.new_empty(n, dtype=dtype)
+    if not _totals(x.contiguous(), y, n, d, 1, "square"):
+        raise TypeError("Unsupported square-sum precision")
+    return y
 
 
 def reduce(x, kind="sum", dim=None, keepdim=False, *, dtype=None, index=False, out=None):

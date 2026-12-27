@@ -459,9 +459,9 @@ def screen_fast(n: int, d: int, device: xp.device, *, streamed: bool = False) ->
 
     Above padded > 1024 bytes per row (128 * padded > 128 KiB), exact scalar dot-product
     verification spills L1 and loses to cuBLAS Tensor-Core GEMM (`probe_knn`) for in-core inputs.
-    The native driver has no such GEMM. Keep the certified screen and
-    the direct double ranking on it, as on streamed input, through the
-    full signed-accumulation domain.
+    With the native driver, complete joins can instead use certified
+    tiled products. Partial probes and streamed inputs retain the
+    bounded screen through the full signed-accumulation domain.
     """
     if not supported(n, d, device):
         return False
@@ -471,8 +471,7 @@ def screen_fast(n: int, d: int, device: xp.device, *, streamed: bool = False) ->
     if 128 * padded <= 1 << 17:
         return True
     if xp.native():
-        from ._native import runtime as _rt
-        return not _rt.has_cublas()
+        return True
     return False
 
 
@@ -635,7 +634,7 @@ def _tasks(tab, ends, tile):
 
 
 class _Order:
-    """List plans in bounded host panels, built with a fixed summation order."""
+    """List plans in bounded panels, built with a fixed summation order."""
 
     def __init__(self, X, centers):
         self.X, self.centers = X, centers
@@ -660,7 +659,7 @@ class _Order:
 
     def _sort(self, tab):
         if tab.is_cuda:
-            return tab[self.order].cpu()
+            return tab[self.order]
         self.pool.join()
         return tab.index_select(0, self.order.cpu())
 
@@ -882,6 +881,22 @@ class _Join:
         return self.ids, d
 
 
+def complete(search, q, k):
+    """A full MMA fragment or more, every list, no excluded row."""
+    from ._native.queries import standard
+    from ._native.products import nearest
+    from .primitives import far_norm_threshold
+    x = search.X
+    if (0 < k <= min(len(x), MAX_SHELL) and q.dtype == x.dtype == xp.float32
+            and supported(*x.shape, x.device)):
+        try:
+            if standard(q, search.centers, far_norm_threshold(q.dtype)):
+                return nearest(x, q, k)[0]
+        except xp.cuda.OutOfMemoryError:
+            pass
+    return None
+
+
 def query_knn(search, q, tab, k):
     """Rebuild disposable reference codes only for dense query batches.
 
@@ -894,10 +909,7 @@ def query_knn(search, q, tab, k):
             or x.stride(0) != 1 or x.dtype != xp.float32 or q.dtype != x.dtype
             or not supported(*x.shape, x.device)):
         return None
-    if 128 * padded > 1 << 17 and xp.native():
-        from ._native import runtime as _rt
-        if _rt.has_cublas():
-            return None
+
     try:
         join = _Join(search, k, self_join=False)
         return join.visit(0, tab, queries=q)
@@ -972,12 +984,28 @@ def fit_knn(X, k, *, seed, plan=None):
     """Like probe_knn, with integer bounds on devices with signed byte MMA."""
     if not 1 <= k <= min(MAX_SHELL, len(X) - 1):
         raise ValueError(f"Expected between 1 and {min(MAX_SHELL, len(X) - 1)} neighbours, got {k}")
-    if not screen_fast(*X.shape, X.device, streamed=isinstance(X, Rows)):
-        if xp.native() and X.is_cuda and not isinstance(X, Rows) and X.dtype == xp.float32:
-            return _wide_exact_knn(X, k, seed=seed)
-        return probe_knn(X, k, seed=seed)
+    fast = screen_fast(*X.shape, X.device, streamed=isinstance(X, Rows))
+    if not fast:
+        if not (xp.native() and X.is_cuda and not isinstance(X, (Rows, AffineRows)) and X.dtype == xp.float32):
+            return probe_knn(X, k, seed=seed)
     if plan is None:
         plan = _Order(X, _fit_centers(X, seed))
+    # The first comparison is against infinity, so both initial
+    # prefixes are mandatory. If they exhaust the lists, the original
+    # ranking is exhaustive. Run it in contiguous product tiles with
+    # bounded witnesses and the same double-precision warp reduction.
+    if (xp.native() and len(plan.centers) <= 2*_FIRST_LISTS - 1
+            and not isinstance(X, (Rows, AffineRows)) and X.dtype == xp.float32):
+        from ._native.products import nearest
+        try:
+            ids, distances = nearest(X, X, k, 0)
+        except xp.cuda.OutOfMemoryError:
+            pass  # The reference screen does not allocate a product tile.
+        else:
+            search = ListSearch(X, plan.labels, plan.centers, len(plan.centers))
+            return plan.order, ids.int(), distances, plan.labels, search
+    if not fast:
+        return _wide_exact_knn(X, k, seed=seed)
     search = _Join(plan, k)
     # The first check compares with infinity, so a second prefix is
     # mandatory. Record the first sum at the same boundary even when
@@ -1018,8 +1046,6 @@ def fit_graph(X, shell, local, seed):
         depth, count = level_sizes(len(X), local)
         X.prepare(depth*count)
     links = FarLinks(X, labels, local, seed=seed, defer_reverse=True)
-    if links.levels:
-        links.to = X.pool.save(links.to) if isinstance(X, Rows) else links.to.cpu()
     if plan is not None:
         order, ids, dist, labels, found = fit_knn(X, shell, seed=seed, plan=plan)
     if isinstance(X, Rows):

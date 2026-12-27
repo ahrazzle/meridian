@@ -51,12 +51,24 @@ extern "C" __global__ void team_mates(const float* __restrict__ X, const int* __
 extern "C" __global__ void attract_far(const float2* __restrict__ Y, const void* __restrict__ to,
         const unsigned char* __restrict__ high, const long long* __restrict__ ptr, const int* __restrict__ rev,
         const unsigned char* __restrict__ level, const float* __restrict__ weight, const float* __restrict__ width2,
-        float2* __restrict__ out, float* __restrict__ mass, int n, int m, int s, float scale, int first, int last, int begin) {
+        float2* __restrict__ out, float* __restrict__ mass, const int* span,
+        int n, int m, int s, float scale, int first, int last, int begin) {
     constexpr int W = LINK_LANES;
     int lane = threadIdx.x % W;
     long long i = ((long long)blockIdx.x * blockDim.x + threadIdx.x) / W;
     unsigned mask = __ballot_sync(0xffffffffu, i < n);
     if (i >= n) return;
+    if (span) {
+        first = span[0] * s;
+        last = span[1] * s;
+    }
+    if (last == first) {
+        if (!lane) {
+            out[i + begin] = make_float2(0.f, 0.f);
+            if (mass) mass[i + begin] = 0.f;
+        }
+        return;
+    }
     Distant d = {to, high, rev, level};
     long long row = i + begin;
     float2 y = Y[row];
@@ -121,7 +133,9 @@ class FarLinks:
         center = xp.zeros((len(size), D), device=dev, dtype=xp.float64)
         step = max(1, (1 << (25 if dev.type == "cuda" else 20)) // D)
         for a in range(0, N, step):
-            center.index_add_(0, lists[a:a + step], X[a:a + step].double())
+            block = X[a:a + step]
+            center.index_add_(0, lists[a:a + step], block if xp.native() else block.double())
+            del block
         center /= size.clamp_min(1)[:, None]
         n_near = min(len(size), _FIRST_LISTS + 4 * math.ceil(_ENOUGH * self.reach * len(size) / N))
         n_patch, stretch2 = 0, None
@@ -159,13 +173,23 @@ class FarLinks:
                                   (N + 255) // 256, 256):
                     raise RuntimeError("CUDA kernel launch failed")
             del table
-        if not defer_reverse:
+        # Both the initial lists and a rebuild in the geodesic metric
+        # must end up in the same address space as the rest of the graph.
+        if defer_reverse:
+            from ._stream import Rows
+            if isinstance(X, Rows):
+                self.to = X.pool.save(self.to)
+        else:
             self._reverse()
 
     def _reverse(self, step: int = 1 << 24) -> None:
         if self.to.device.type == "cpu":
             from ._host.ops import transpose
             self.ptr, self.rev, self.rev_level = transpose(self.to, per_level=self.s)
+            return
+        if xp.native():
+            from ._stream import _transpose
+            self.ptr, self.rev, self.rev_level = _transpose(None, self.to, stride=self.s)
             return
         N, m, to = self.N, self.to.shape[1], self.to.view(-1)
         count = xp.zeros(N, device=to.device, dtype=xp.int64)
@@ -249,21 +273,27 @@ class FarLinks:
         w2 = xp.ones_like(w) if widths is None else xp.tensor(widths, device=Y.device, dtype=xp.float32).square_()
         if Y.device.type == "cuda":
             active = [i for i, w_i in enumerate(weights) if w_i != 0.0]
-            first = active[0] * self.s if active else 0
-            last = (active[-1] + 1) * self.s if active else 0
-            def pull(begin, count, arrays):
-                if not _launch_ex(_SRC, b"attract_far", (Y, *arrays, w, w2, out, mass),
-                                  (count, self.to.shape[1], self.s, 4.0 / self.N, first, last, begin),
-                                  (count * _TEAM + 255) // 256, 256, fast_math=True):
-                    raise RuntimeError("CUDA kernel launch failed")
-            if hasattr(self, "blocks"):
-                def apply(begin, count, buffers):
-                    to, rev, level = buffers
-                    pull(begin, count, (to, None, self.ptr, rev, level))
-                self.blocks.each(apply)
-            else:
-                pull(0, self.N, self.arrays())
+            first = active[0] if active else 0
+            last = active[-1] + 1 if active else 0
+            self.device_pull(Y, w, w2, out, mass, first, last)
         else:
             if not _launch_ex(_SRC, b"attract_far", (Y, self.to, self.ptr, self.rev, self.rev_level, w, w2, out, mass),
                               (self.N, self.to.shape[1], self.s, 4.0 / self.N), (self.N + 255) // 256, 256, fast_math=True):
                 raise RuntimeError("CUDA kernel launch failed")
+
+    def device_pull(self, Y, w, w2, out, mass, first, last, span=None):
+        """Apply weights already on the stream to a contiguous span of levels."""
+        first, last = first * self.s, last * self.s
+
+        def pull(begin, count, arrays):
+            if not _launch_ex(_SRC, b"attract_far", (Y, *arrays, w, w2, out, mass, span),
+                              (count, self.to.shape[1], self.s, 4.0 / self.N, first, last, begin),
+                              (count * _TEAM + 255) // 256, 256, fast_math=True):
+                raise RuntimeError("CUDA kernel launch failed")
+        if hasattr(self, "blocks"):
+            def apply(begin, count, buffers):
+                to, rev, level = buffers
+                pull(begin, count, (to, None, self.ptr, rev, level))
+            self.blocks.each(apply)
+        else:
+            pull(0, self.N, self.arrays())

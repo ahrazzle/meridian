@@ -1,4 +1,4 @@
-# MERIDIAN (meridian-embed 0.25.0)
+# MERIDIAN (meridian-embed 0.26.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/meridian/blob/main/paper/MERIDIAN.pdf)
 [![PyPI](https://img.shields.io/pypi/v/meridian-embed.svg)](https://pypi.org/project/meridian-embed/)
@@ -8,7 +8,13 @@ https://github.com/user-attachments/assets/e0ce1ad6-e28f-4232-8fa7-b83f8a99a421
 
 **MERIDIAN** is a zero-tuning-knob manifold embedding library for tabular and single-cell data. It preserves local neighborhoods, unrolls curved manifolds without distorting flat clouds, and supports zero-drift out-of-sample `transform()` and streaming `partial_fit()` from small tables up to tens of millions of cells.
 
-In **0.25.0**, MERIDIAN removes PyTorch completely (`numpy`, `scipy`, and `numba` only), adding a C++20/OpenMP CPU accelerator (runtime AVX-512/AVX2/scalar dispatch) and extending native CUDA Driver support to 3-D, `core`, compressed, precomputed, sparse, and `k>64` GPU routes. On matched 8-core CPU, 585k Lung runs **3.4× faster** (47.0 s) with **2.1× less RAM** (1,048 MiB).
+In **0.26.0**, full-epoch CUDA Graph capture/replay, exact warp-tiled direct Cauchy repulsion (N ≤ 24,725), shared-memory warp Cholesky chart solves, and lossless deferred reference staging accelerate L4 fits **3.0×–5.5×** (10k in **0.38 s**, 4096-D in **0.30 s**), cut total GPU + Host memory **2.1×–2.2×** (10k **522 MiB**, 14.3M Atlas **-8.0 GiB**), and keep Open-20 quality within 0.0005.
+
+![MERIDIAN 0.26.0 full-epoch CUDA graph speedups, total Host + VRAM memory cuts, and Open-20 quality parity](docs/meridian-v026-cuda-graphs.png)
+
+*Strictly matched-hardware paired benchmarks (0.25.0 vs. 0.26.0 wheels, zero PyTorch/NVRTC/cuBLAS): Panel A shows L4 and H100 speedups (3.05×–5.46× warm L4, 2.03× Open-20 median, 1.13×–1.26× million-cell H100); Panel B shows Total (Host VmHWM + Peak Physical VRAM) cut 2.11×–2.19× on L4 and -8.0 GiB on 14.3M Atlas; Panel C confirms Open-20 quality within 0.00022 and L4 controls.*
+
+In **0.25.0**, MERIDIAN removed PyTorch completely (`numpy`, `scipy`, and `numba` only), adding a C++20/OpenMP CPU accelerator (585k Lung 3.4× faster at 1,048 MiB on 8 CPU cores) and extending native CUDA Driver support to 3-D, `core`, compressed, precomputed, sparse, and `k>64` GPU routes.
 
 ![MERIDIAN 0.25.0 PyTorch-free matched 8-core CPU speed/RAM, matched GPU total memory and wide-D speedups, and quality parity](docs/meridian-v025-torchfree-cpu-gpu.png)
 
@@ -53,6 +59,26 @@ In **0.22.0**, custom full-row CUDA operators sped up warm H100 atlases and extr
 ![MERIDIAN 0.18.0 full-row CUDA megascale comparison](docs/meridian-v018-real-maps.png)
 
 *Full-row CUDA maps across 585k lung, 1.26M immune, 1.3M mouse brain, and 14.27M 607-species atlases.*
+
+## What Changed in 0.26.0 (Full-Epoch CUDA Graphs, Shared-Warp Chart Solve & 2.2× Lower Total GPU Memory)
+
+- **Full-epoch CUDA Graph replay & device clock (`_native/epochs.py`, `motion.py`, `direct.py`):** Captures planar GPU epochs into CUDA graphs driven by a device-resident clock with exact warp-tiled `Direct` repulsion (N ≤ 24,725). L4 warm 10k drops 1.154 → **0.378 s** (**3.05×**), Open-20 median drops **2.03×** (0.529 s), and H100 ≤10k cohorts run **2.0×–2.4× faster**.
+- **Shared-warp Cholesky chart & deferred reference staging (`_place.py`, `_native/reference.py`):** Warp shared-memory Cholesky cuts L4 VRAM **3.0×** (676 → **230 MiB** on 10k; 918 → **302 MiB** on 4096-D), and lossless GPU/float16 reference staging cuts L4 total memory **2.11×–2.19×** (522 / 630 MiB) and saves **8.0 GiB** on 14.27M Atlas (47.1 → **39.1 GiB**).
+- **Zero-cuBLAS wide-D speed & exact quality/CPU parity (`_native/products.py`, `_screen.py`, `_ranks.py`):** Thin float64 tiles and Morton spatial ranks speed L4 2k × 4,096 warm fit **5.46×** (0.300 s) and `transform(500)` **7.77×** (22.9 ms) with 0 `libcublas`. Open-20 quality stays within 0.00022 (6/9 rise, 0 dups), and 8-core CPU outputs stay bit-exact.
+- **Lifecycle & memory hardening:** Fixed `Direct` `renew=False` first-call normalization, added stream-event synchronization on deferred `Reference.buffer`, immediate VMM trim when the last device tensor dies, fine-mesh + cell-table VRAM shrink-back when outlier spans contract, exception-safe graph capture teardown, and 0 unguarded `torch` imports across `tests/`.
+
+| Matched-Hardware Benchmark (0.25.0 → 0.26.0) | Hardware | Total Mem (MiB, Host+VRAM) | Graph Fit Wall (s) | Repeat / Query Wall | Quality / Parity |
+|---|---|---:|---:|---:|---|
+| **L4 10k × 50 (cold / warm / tr)** | NVIDIA L4 | 1101.0 → **521.9** (292+230) | 2.283 → **0.762** (cold) | 1.154 → **0.378 s** (warm) | tr 19.7→**8.5 ms**, 0 torch/nvrtc/cublas |
+| **L4 2k × 4096 Wide-D (no cuBLAS)** | NVIDIA L4 | 1381.3 → **630.4** (328+302) | 2.283 → **0.646** (cold) | 1.636 → **0.300 s** (warm) | tr 178.1→**22.9 ms** (7.8×), 0 cublas |
+| **L4 250k / 250k 50-D Gaussian** | NVIDIA L4 | 1544.7 → **1474.1** (438+1036) | 4.929 → **4.199** (fit) | 4.766 → **4.387 s** (pf) | tr 0.404→**0.371 s**, 0/0 dups, 0.0 drift |
+| **L4 Open-20 (20 sets, 3 seeds)** | NVIDIA L4 | 1616.4 → **1615.1** (Host) | 1.277 → **0.786** (mean) | 1.073 → **0.529 s** (med) | R1 0.7909, R15 0.6544, T15 **0.9823**, ARI **0.4162** |
+| **H100 1.3M Mouse Brain (50-D)** | NVIDIA H100 | 4626.3 → **4478.8** (1258+3221) | 5.941 → **4.721** (cold) | 4.964 → **4.367 s** (warm) | Host RAM 1783→**1258 MiB** (-526 MiB) |
+| **H100 14.27M Atlas607 (307-D f16)** | NVIDIA H100 | 48185.5 → **40003.0** (17844+22159) | 73.632 → **64.938** (fit) | — | **-8.0 GiB** total (-9.78 GiB Host RAM) |
+| **H100 Real Open-10 (3 warm reps)** | NVIDIA H100 | 1526.0 → 1539.2 (668+871) | 0.717 → **0.561** (mean) | 0.688 → **0.499 s** (med) | N≤10k 2.0×–2.4× faster (zeisel 0.396→**0.165 s**) |
+| **8-Core CPU 10k × 50 (bit-exact)** | 8-core CPU | 157.0 → **156.3** (Host) | 1.345 → **1.302** (fit) | 0.052 → 0.052 s (tr) | Bit-exact SHA-256 vs. 0.25.0, 0.0 T=1/4/8 |
+
+*Honest trade-offs: L4 10k frozen `partial_fit(1k)` runs slower (0.187 → 0.467 s) due to single-batch chart setup, H100 `davie2018_drosophila_brain57k` is flat (+6 ms, 1.013 → 1.019 s), H100 Brain/Atlas resident reference staging trades +0.37/+1.79 GiB VRAM for -0.51/-9.78 GiB Host RAM (net -0.14/-7.99 GiB Total saved!), and Open-20 quality moves ≤0.00022.*
 
 ## What Changed in 0.25.0 (100% PyTorch-Free CPU + 3-D + GPU, 3.4× Faster 8-Core CPU & Faster Wide-D GPU)
 

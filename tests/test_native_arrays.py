@@ -663,7 +663,9 @@ def test_fft_memory_retry_and_execution_errors(device, monkeypatch, where, code)
     monkeypatch.setattr(runtime, "local_fft", lambda path: Fourier())
     raw = np.random.default_rng(71).standard_normal((1979, 19)).astype("f")
     original = raw.copy()
-    fit = MERIDIAN(device="cuda", atlas_size=257, n_epochs=56, seed=8)
+    # A small unconstrained map can evaluate the exact pair sum without
+    # making an FFT plan. Request the mesh being tested explicitly.
+    fit = MERIDIAN(device="cuda", atlas_size=257, n_epochs=56, seed=8, grid_size=128)
     if code == 2:  # CUFFT_ALLOC_FAILED
         layout = fit.fit_transform(raw)
         assert fit.fit_route_ == {"rows": "all", "reason": None, "streamed": True}
@@ -1045,3 +1047,43 @@ def test_optional_cublas_parity_and_fallback(monkeypatch):
     assert np.allclose(out_with, out_without, atol=1e-3, rtol=1e-4)
     assert dev.live == 0
     assert dev.pins == 0
+
+
+@pytest.mark.parametrize("failure", [2, 719])
+def test_whole_step_replay_failure(device, monkeypatch, failure):
+    """Only an allocation failure may restart a map with streamed tables."""
+    from meridian._native import driver, ffi
+
+    raw = np.random.default_rng(5937).normal(size=(1701, 11)).astype("f")
+    original = raw.copy()
+    raw.flags.writeable = False
+    gc.collect()
+    live = device.live
+    launch = ffi.cuGraphLaunch
+    injected = False
+
+    def once(*args):
+        nonlocal injected
+        if not injected:
+            injected = True
+            return (failure,)
+        return launch(*args)
+
+    monkeypatch.setattr(ffi, "cuGraphLaunch", once)
+    model = MERIDIAN(device="cuda", n_epochs=61, seed=8)
+    if failure == ffi.OUT_OF_MEMORY:
+        with pytest.warns(RuntimeWarning, match="streaming host-backed tables"):
+            y = model.fit_transform(raw)
+        assert model.fit_route_ == {"rows": "all", "reason": None, "streamed": True}
+        assert np.isfinite(y).all()
+        np.testing.assert_array_equal(model.transform(raw), y)
+    else:
+        with pytest.raises(RuntimeError) as error:
+            model.fit(raw)
+        assert not isinstance(error.value, driver.DeviceFull)
+        del error
+    assert injected
+    del model
+    gc.collect()
+    assert (device.depth, device.live, device.pins) == (0, live, 0)
+    np.testing.assert_array_equal(raw, original)

@@ -95,6 +95,16 @@ extern "C" __global__ void select_rows(const int* slots, const unsigned short* w
     target[i] = edge.id((long long)row[i]*k + slot[i], row[i]);
 }
 
+extern "C" __global__ void extract_columns(const int* slots, const unsigned short* weights,
+        const uint2* page, const unsigned char* upper, const int* columns,
+        int* selected, int n, int k, int m) {
+    long long at = (long long)blockIdx.x*blockDim.x+threadIdx.x;
+    if (at >= (long long)n*m) return;
+    int i = (int)(at/m);
+    Edges edge = {slots,weights,page,upper};
+    selected[at] = edge.id((long long)i*k+columns[at%m], i);
+}
+
 // Sum each positive row independently; differencing two prefixes can lose
 // small weights and changes with the parallel prefix reduction order.
 extern "C" __global__ void row_mass(const int* slots, const unsigned short* weights,
@@ -217,6 +227,19 @@ def select(graph, row, slot):
     target = xp.empty_like(row)
     _run(b"select_rows", (*outgoing(graph), row, slot, target), (len(row), graph.k), len(row))
     return target
+
+
+def rank_columns(graph, columns):
+    """Read the required original ranks only after the optimization.
+
+    The graph has already been compacted. Decode straight from its
+    outgoing slots without retaining another table during the solve.
+    """
+    result = graph.idx.new_empty(graph.N, len(columns))
+    which = graph.idx.new_tensor(columns)
+    _run(b"extract_columns", (*outgoing(graph), which, result),
+         (graph.N, graph.k, len(columns)), result.numel())
+    return result
 
 
 def attract(graph, Y, out):

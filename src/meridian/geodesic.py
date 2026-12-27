@@ -31,6 +31,7 @@ from __future__ import annotations
 import math
 import numpy as np
 from . import _arrays as xp
+from ._patch_graph import Adjacency, Bridges, components, partition
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -426,9 +427,23 @@ def _batched_centroid_thickness(C_t: xp.Tensor, ii: np.ndarray, sub: csr_matrix,
     return float(np.median(vals))
 
 
-def _apsp_gpu(sub: csr_matrix, dev: xp.device) -> np.ndarray:
+_PATH_ROWS = 48 * 1024 // (2 * 8)
+
+
+def _apsp_gpu(sub: csr_matrix | Adjacency, dev: xp.device) -> np.ndarray:
     """Exact float64 all-pairs shortest paths via edge-batched GPU Bellman-Ford (bit-identical to Dijkstra)."""
     n = int(sub.shape[0])
+    # Two distance layers must fit the portable 48 KiB shared arena.
+    if xp.native() and n and n <= _PATH_ROWS:
+        from ._graph_cuda import _SEARCH
+        ptr = xp.as_tensor(sub.indptr, device=dev, dtype=xp.int32)
+        col = xp.as_tensor(sub.indices, device=dev, dtype=xp.int32)
+        length = xp.as_tensor(sub.data, device=dev, dtype=xp.float64)
+        result = xp.empty(n, n, device=dev, dtype=xp.float64)
+        result.gpu.launch(_SEARCH, "paths", (ptr, col, length, result, n), n, shared=2*n*8)
+        return result.cpu().numpy()
+    if isinstance(sub, Adjacency):
+        sub = sub.csr()
     coo = sub.tocoo()
     u = xp.as_tensor(coo.row, device=dev, dtype=xp.long)
     v = xp.as_tensor(coo.col, device=dev, dtype=xp.long)
@@ -515,13 +530,12 @@ def _centroid_1d_deficit(mu_c_np: np.ndarray, sub: csr_matrix, mu_c_t: xp.Tensor
 
 
 @xp.no_grad()
-def _device_components(nb: xp.Tensor, patch: xp.Tensor, min_size: int, budget: int = 1 << 24) -> tuple[np.ndarray, int, csr_matrix] | None:
+def _device_components(nb: xp.Tensor, patch: xp.Tensor, min_size: int, budget: int = 1 << 24) -> tuple[np.ndarray, int, Bridges] | None:
     """Connected components of the mutual k-NN graph inside every patch, and the mutual edges between them.
 
     Returns (component of every point or -1, number of components, upper-triangular edge counts), numbered by
     their smallest member, or None when no two components of at least min_size points are linked.
     """
-    from scipy.sparse import csr_matrix
     N = len(nb)
     dev = nb.device
     from . import _host
@@ -568,7 +582,7 @@ def _device_components(nb: xp.Tensor, patch: xp.Tensor, min_size: int, budget: i
         return None
     key, count = xp.unique(xp.minimum(a, b)[link] * M + xp.maximum(a, b)[link], return_counts=True)
     key = key.cpu().numpy()
-    return comp.cpu().numpy(), M, csr_matrix((count.double().cpu().numpy(), (key // M, key % M)), shape=(M, M))
+    return comp.cpu().numpy(), M, Bridges(M, key, count.double().cpu().numpy())
 
 
 @xp.array_helper
@@ -596,8 +610,6 @@ def compute_developable_macro_metric(
     >= 6 patches, >= 4 points for rank-3 SVD) and continuous Euler-Betti + Shannon
     1-D deficit with zero degree vetoes or retry ladders.
     """
-    from scipy.sparse import csr_matrix
-    from scipy.sparse.csgraph import connected_components, shortest_path
     dev = centroids.device
     dtype = centroids.dtype
     C0_t = centroids.detach().to(xp.float64)
@@ -626,7 +638,7 @@ def compute_developable_macro_metric(
         pre = _device_components(knn_idx, assign, min_fragment)
         if pre is None:
             return _ret_amb0()
-        asg, M, C_up = pre
+        asg, M, coo = pre
     elif has_X and int(X.shape[0]) == asg0.shape[0] and len(mu_u) > 0:
         N_pts = asg0.shape[0]
         same_p = asg0[mu_u] == asg0[mu_v]
@@ -642,6 +654,8 @@ def compute_developable_macro_metric(
             lab_pt = _uf_roots(N_pts, np.ascontiguousarray(su, dtype=np.int64), np.ascontiguousarray(sv, dtype=np.int64))
             nc_pt = N_pts
         else:
+            from scipy.sparse import csr_matrix
+            from scipy.sparse.csgraph import connected_components
             Aw = csr_matrix(
                 (np.ones(2 * len(su), dtype=np.int8), (np.concatenate([su, sv]), np.concatenate([sv, su]))),
                 shape=(N_pts, N_pts),
@@ -679,14 +693,12 @@ def compute_developable_macro_metric(
             return _ret_amb0()
         a_e = np.minimum(au[diff], av[diff])
         b_e = np.maximum(au[diff], av[diff])
-        C_up = csr_matrix((np.ones(len(a_e), dtype=np.float64), (a_e, b_e)), shape=(M, M))
-        C_up.sum_duplicates()
-    C_sym = C_up + C_up.T
-    deg_patch = np.asarray(C_sym.sum(axis=1)).ravel()
-    c2_sum = np.asarray(C_sym.multiply(C_sym).sum(axis=1)).ravel()
+        key, count = np.unique(a_e * M + b_e, return_counts=True)
+        coo = Bridges(M, key, count.astype(np.float64))
+    deg_patch = coo.degree(coo.data)
+    c2_sum = coo.degree(coo.data * coo.data)
     k_eff = np.where(c2_sum > 0.0, (deg_patch * deg_patch) / np.maximum(c2_sum, 1.0), 1.0)
     patch_floor = np.where(deg_patch > 0.0, np.minimum(deg_patch / (k_eff * k_eff), deg_patch), 0.0)
-    coo = C_up.tocoo()
     min_req_e = np.maximum(MIN_MUTUAL, np.ceil(np.minimum(patch_floor[coo.row], patch_floor[coo.col])).astype(np.int64))
     keep_e = coo.data >= min_req_e
     u_e = coo.row[keep_e].astype(np.int64)
@@ -695,23 +707,18 @@ def compute_developable_macro_metric(
         return _ret_amb0()
 
     # Purely topological component check BEFORE computing split centroids or copying X
-    A_topo = csr_matrix(
-        (np.ones(2 * len(u_e), dtype=np.int8), (np.concatenate([u_e, v_e]), np.concatenate([v_e, u_e]))),
-        shape=(M, M),
-    )
-    n_comp, labels = connected_components(A_topo, directed=False)
-    deg_all = np.diff(A_topo.indptr)
-    cand_comps: list[np.ndarray] = []
-    for c in range(n_comp):
-        ii_c = np.where(labels == c)[0]
-        if len(ii_c) >= 6:
-            if has_X:
-                # Exact algebraic short-circuit: a tree has beta_1 = |E| - |V| + 1 = 0 -> e_topo = 1.0 >= e_bend
-                # (since G >= D by Euclidean triangle inequality, e_bend = ||G - D|| / ||G|| <= 1.0 always).
-                n_e_c = int(A_topo[ii_c][:, ii_c].nnz // 2)
-                if (n_e_c - len(ii_c) + 1) <= 0:
-                    continue
-            cand_comps.append(ii_c)
+    n_comp, labels = components(M, u_e, v_e)
+    deg_all = np.bincount(u_e, minlength=M) + np.bincount(v_e, minlength=M)
+    # The handshake identity counts every edge exactly twice. Isolated
+    # patches and tree components need no submatrix of the parent graph.
+    sizes = np.bincount(labels, minlength=n_comp)
+    edges = np.bincount(labels[u_e], minlength=n_comp)
+    used = sizes >= 6
+    if has_X:
+        used &= edges >= sizes
+    offsets = np.r_[0, np.cumsum(sizes)]
+    order = np.argsort(labels, kind="stable")
+    cand_comps = [order[offsets[c]:offsets[c+1]] for c in np.flatnonzero(used)]
     if not cand_comps:
         return _ret_amb0()
 
@@ -744,11 +751,6 @@ def compute_developable_macro_metric(
     u_t = xp.as_tensor(u_e, device=dev, dtype=xp.long)
     v_t = xp.as_tensor(v_e, device=dev, dtype=xp.long)
     w_e = xp.linalg.norm(mu_t.index_select(0, u_t) - mu_t.index_select(0, v_t), dim=1).cpu().numpy()
-    A = csr_matrix(
-        (np.concatenate([w_e, w_e]), (np.concatenate([u_e, v_e]), np.concatenate([v_e, u_e]))),
-        shape=(M, M),
-    )
-
     # Point-level thickness is computed lazily only for components surviving e_topo < e_bend
     local_thick: np.ndarray | None = None
     lt_computed = False
@@ -773,10 +775,13 @@ def compute_developable_macro_metric(
             D_out = D_amb_np.copy()
             anchor = C_np.copy()
 
-    for ii in cand_comps:
-        sub = A[ii][:, ii]
+    for ii, sub in partition(M, labels, u_e, v_e, w_e, cand_comps):
         degs_c = np.diff(sub.indptr)
-        G_geo = _apsp_gpu(sub, dev) if (dev.type == "cuda" and 48 <= len(ii) <= 2048) else shortest_path(sub, directed=False)
+        if dev.type == "cuda" and len(ii) <= _PATH_ROWS:
+            G_geo = _apsp_gpu(sub, dev)
+        else:
+            from scipy.sparse.csgraph import shortest_path
+            G_geo = shortest_path(sub.csr(), directed=False)
         if not np.isfinite(G_geo).all():
             continue
         ii_t = xp.as_tensor(ii, device=dev, dtype=xp.long)
