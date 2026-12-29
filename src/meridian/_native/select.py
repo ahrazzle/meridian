@@ -49,7 +49,22 @@ def _ordered(x, dim, desc, keep=None, values=True, top=None, stable=True):
     rows = math.prod(t.shape[:-1])
     shape = (*t.shape[:-1], keep)
     if not x.is_cuda:
+        from .. import _arrays as xp
         a = t.buffer
+        if (not desc and top is not None and a.dtype == np.float32
+                and keep < width and a.flags.c_contiguous and not xp.native()):
+            from .. import _host
+            v = np.empty(shape, np.float32)
+            ids = np.empty(shape, np.int64)
+            # The stable prefix is local to a row, including across a
+            # batch of charts. The contiguous views only change shape;
+            # do not sort or retain the discarded columns.
+            buffers = a.reshape(rows, width), v.reshape(rows, keep), ids.reshape(rows, keep)
+            if not _host.invoke("ordered_prefix", buffers):
+                from .._cpu import _compute
+                from .._kernels_cpu import ordered_prefix
+                _compute(ordered_prefix, *buffers)
+            return Result(x.host(v).transpose(dim, -1), x.host(ids).transpose(dim, -1))
         if desc:
             if a.dtype.kind == "f":
                 # Reverse the input as well as the output so ties stay stable.
@@ -58,7 +73,8 @@ def _ordered(x, dim, desc, keep=None, values=True, top=None, stable=True):
                 index = np.argsort(~a, axis=-1, kind="stable")
         else:
             index = np.argsort(a, axis=-1, kind="stable")
-        index = index[..., :keep].copy()
+        if keep != width:
+            index = index[..., :keep].copy()
         v = x.host(np.take_along_axis(a, index, -1)) if values else None
         ids = x.host(index)
     else:
@@ -82,6 +98,18 @@ def _one(x, dim, keep, k=None, omit_nan=False):
     if dim is None:
         if not x.numel():
             return x.new_empty(()).fill_(np.nan)
+        if not x.is_cuda and k is None:
+            # We need just the lower middle order statistic, not all
+            # sorted values and an array of 64-bit indices of equal size.
+            a = x.buffer.reshape(-1)
+            if x.dtype.kind == "f":
+                missing = np.isnan(a)
+                if missing.any():
+                    if not omit_nan or missing.all():
+                        return x.new_empty(()).fill_(np.nan)
+                    a = a[~missing]
+            at = (len(a) - 1) // 2
+            return x.host(np.asarray(np.partition(a, at)[at]))
         if x.is_cuda and x.dtype == np.float32 and k is None:
             from .order import median_float
 

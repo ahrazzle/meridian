@@ -47,21 +47,14 @@ __device__ __forceinline__ float slope(float u, float p, int size) {
     return p;
 }
 
-// When the columns fit in a warp, give one column to each lane. Carry
-// the original ordinal below the squared distance so the sort is stable.
+// Use every lane both as an edge and as a contributor to the disc
+// total. Only the order of additions depends on the parallel layout.
 constexpr unsigned full = 0xffffffffu;
-__device__ __forceinline__ unsigned long long sort_lane(unsigned long long x, int lane) {
+__device__ __forceinline__ float total(float value) {
     #pragma unroll
-    for (int g = 2; g <= 32; g <<= 1) {
-        #pragma unroll
-        for (int s = g >> 1; s; s >>= 1) {
-            auto t = __shfl_xor_sync(full, x, s);
-            x = bool(lane & g) ^ bool(lane & s) ? max(t, x) : min(t, x);
-        }
-    }
-    return x;
+    for(int k=16; k; k>>=1) value+=__shfl_xor_sync(full,value,k);
+    return value;
 }
-
 extern "C" __global__ void rank_warp(const float* __restrict__ Y, const int* __restrict__ T, const int* __restrict__ W, const int* __restrict__ ladder, const float* __restrict__ share,
     const int* __restrict__ rank, const float* __restrict__ weight, float* __restrict__ g, float* __restrict__ radius, const float* __restrict__ lack, const int N, const int first, const int m, const int w, const int near, const int sizes, const int middle, const float entropy) {
     const int i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
@@ -69,8 +62,17 @@ extern "C" __global__ void rank_warp(const float* __restrict__ Y, const int* __r
     const float x = Y[2LL * (first + i)], y = Y[2LL * (first + i) + 1];
     int j = lane < w ? W[(long long)i * w + lane] : 0;
     float dx = x - Y[2LL * j], dy = y - Y[2LL * j + 1], d = fmaxf(dx * dx + dy * dy, 1e-30f);
-    auto sorted = sort_lane(lane < near ? (unsigned long long)__float_as_uint(d) << 32 | lane : ~0ULL, lane);
-    int col = lane < near ? int(sorted) : lane;
+    // All-pairs order is a stable permutation in one warp. Equal
+    // scores prefer the smaller original column number.
+    int position=0;
+    for (int h=0; h<near; ++h) {
+        float peer=__shfl_sync(full,d,h);
+        position+=peer<d || (peer==d && h<lane);
+    }
+    __shared__ int perm[4][32];
+    perm[threadIdx.x>>5][lane<near ? position : lane]=lane;
+    __syncwarp();
+    int col=perm[threadIdx.x>>5][lane];
     j = __shfl_sync(full, j, col); d = __shfl_sync(full, d, col);
     dx = __shfl_sync(full, dx, col); dy = __shfl_sync(full, dy, col);
     const int t = lane < m ? T[(long long)i * m + lane] : 0;
@@ -93,49 +95,59 @@ extern "C" __global__ void rank_warp(const float* __restrict__ Y, const int* __r
         for (int q = 0; q < inside; ++q) sum += __shfl_sync(full, at, q);
         missing = fmaxf(sum, 0.f) / (1 + inside);
     }
-    // Each patch of shared memory belongs to one warp. Lanes first
-    // write a row, then read a column; a bank of padding separates rows.
-    __shared__ float transpose[4][SIZES][33];
-    auto table = transpose[threadIdx.x >> 5];
     const float weight_q = lane < m ? weight[lane] : 0.f;
     const int rank_q = lane < m ? rank[lane] : 0x7fffffff;
-    float pull = 0.f, edge = 0.f;
-    for (int z = sizes - 1; z >= 0; --z) {
-        int k = __shfl_sync(full, size, z);
-        float u = len * __shfl_sync(full, inverse, z), coef = __shfl_sync(full, factor, z) * weight_q;
+    float pull = 0.f, back = 0.f;
+    for (int z=sizes-1; z>=0; --z) {
+        int k=__shfl_sync(full,size,z);
+        int a=__shfl_sync(full,from,z), b=__shfl_sync(full,to,z);
+        float u=len*__shfl_sync(full,inverse,z);
+        float coef=__shfl_sync(full,factor,z)*weight_q;
         float p = k >= rank_q ? slope(u, coef, k) : 0.f;
-        pull += p; table[z][lane] = p;
+        pull+=p;
+        float held=total(p);
+        if (z==middle) held+=missing;
+        if (z==0 && k==1) held+=entropy;
+        if (lane>=a && lane<b) back+=held/(b-a);
     }
-    __syncwarp();
-    if (lane < sizes) {
-        float held = 0.f;
-        for (int q = 0; q < m; ++q) held += table[lane][q];
-        if (lane == middle) held += missing;
-        if (lane == 0 && size == 1) held += entropy;
-        edge = held / (to - from);
+    pull/=len;
+    float push=back/d;
+    float fx=lane<m ? __fmul_rn(pull,ux) : 0.f;
+    float fy=lane<m ? __fmul_rn(pull,uy) : 0.f;
+    float bx=lane<w ? __fmul_rn(-push,dx) : 0.f;
+    float by=lane<w ? __fmul_rn(-push,dy) : 0.f;
+    if (lane<m && t>=first) {atomicAdd(g+2LL*(t-first),-fx);atomicAdd(g+2LL*(t-first)+1,-fy);}
+    if (lane<w && j>=first) {atomicAdd(g+2LL*(j-first),-bx);atomicAdd(g+2LL*(j-first)+1,-by);}
+    float ax=total(fx+bx), ay=total(fy+by);
+    if (!lane) {atomicAdd(g+2LL*i,ax);atomicAdd(g+2LL*i+1,ay);}
+}
+
+// Morton order is local to a block of consecutive rank updates. At its
+// end restore the input IDs before the next stable tree construction.
+extern "C" __global__ void original(const long long* order,
+        const float2* at, const float* lack, float2* y, float* delta, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    y[order[i]] = at[i];
+    delta[order[i]] = lack[i];
+}
+extern "C" __global__ void invert(const long long* order, int* inverse, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) inverse[order[i]] = i;
+}
+extern "C" __global__ void local_ranks(const long long* order, const int* inverse,
+        const int* data, const float* room, const float* delta, int* near,
+        float* target, float* lack, int n, int m) {
+    int i = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
+    if (i >= n) return;
+    long long j = order[i];
+    int lane = threadIdx.x % 32;
+    if (!lane) {
+        target[i] = room[j];
+        lack[i] = delta[j];
     }
-    float back = 0.f;
-    for (int z = 0; z < sizes; ++z) {
-        int a = __shfl_sync(full, from, z), b = __shfl_sync(full, to, z);
-        float value = __shfl_sync(full, edge, z);
-        if (lane >= a && lane < b) back += value;
-    }
-    // Form exactly the products that the opposite ends receive, before
-    // accumulating our two coordinates in their original order.
-    pull /= len;
-    float push = back / d;
-    __syncwarp();
-    table[0][lane] = __fmul_rn(pull, ux); table[1][lane] = __fmul_rn(pull, uy);
-    table[2][lane] = __fmul_rn(-push, dx); table[3][lane] = __fmul_rn(-push, dy);
-    __syncwarp();
-    float along = 0.f;
-    if (lane < 2) {
-        for (int q = 0; q < m; ++q) along += table[lane][q];
-        for (int q = 0; q < w; ++q) along += table[2 + lane][q];
-    }
-    if (lane < m && t >= first) { atomicAdd(g + 2LL * (t - first), -pull * ux); atomicAdd(g + 2LL * (t - first) + 1, -pull * uy); }
-    if (lane < w && j >= first) { atomicAdd(g + 2LL * (j - first), push * dx); atomicAdd(g + 2LL * (j - first) + 1, push * dy); }
-    if (lane < 2) atomicAdd(g + 2LL * i + lane, along);
+    for (int c = lane; c < m; c += 32)
+        near[(long long)i*m + c] = inverse[data[j*m + c]];
 }
 
 extern "C" __global__ void rank_forces(const float* __restrict__ Y, const int* __restrict__ T, const int* __restrict__ W, const int* __restrict__ ladder, const float* __restrict__ share,
@@ -190,13 +202,28 @@ extern "C" __global__ void rank_forces(const float* __restrict__ Y, const int* _
     }
     atomicAdd(g + 2 * i, fx); atomicAdd(g + 2 * i + 1, fy);
 }
-extern "C" __global__ void rank_step(float* __restrict__ Y, float* __restrict__ g, const float* __restrict__ radius, const int N, const float typical, const float rate) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= N) return;
+__device__ __forceinline__ void advance(float* Y, float* g, const float* radius,
+        int i, float typical, float rate) {
     const float unit = fminf(radius[i], typical), x = g[2 * i] * unit, y = g[2 * i + 1] * unit;             // the row's own disc, but not one that is wider than usual
     const float step = rate * unit / (1.f + sqrtf(x * x + y * y));
     Y[2 * i] -= step * x; Y[2 * i + 1] -= step * y;
     g[2 * i] = g[2 * i + 1] = 0.f;
+}
+extern "C" __global__ void rank_step(float* __restrict__ Y, float* __restrict__ g, const float* __restrict__ radius, const int N, const float typical, const float rate) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) advance(Y, g, radius, i, typical, rate);
+}
+// The force consumes the previous lack of room. A separate kernel
+// replaces that quantity only after all endpoints have contributed.
+extern "C" __global__ void continue_ranks(float* Y, float* g, const float* radius,
+        float* lack, const float* wanted, const float* rates, const int* clock, int n, float typical) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    lack[i] = wanted[i] - logf(radius[i]);
+    advance(Y, g, radius, i, typical, rates[*clock]);
+}
+extern "C" __global__ void next_rank(int* clock) {
+    if (!threadIdx.x) ++*clock;
 }
 """
 
@@ -264,13 +291,17 @@ class _Recall:
         own[:, -1] |= ~own.any(1)
         self.around = around[~own].view(self.rows, -1)[:, self.columns].to(xp.int32).contiguous()
 
-    def forces(self, Y: xp.Tensor, g: xp.Tensor, lack: xp.Tensor | None = None) -> None:
+    def forces(self, Y: xp.Tensor, g: xp.Tensor, lack: xp.Tensor | None = None, table=None) -> None:
         """Adds the downhill direction to g. lack: how much less room every row of the map has than it should keep, as the logarithm of a radius."""
         m, w, sizes = self.near.shape[1], len(self.columns), len(self.sizes)
         lanes = WARP if Y.is_cuda and max(m, w, sizes) <= WARP else 1
+        numbers = self.rows, self.first, m, w, self.ranked, sizes, self.middle, _ENTROPY
+        if table is not None:
+            from ._host.ops import packed_forces
+            if packed_forces(table, Y, self.fixed, g, self.radius, lack, numbers):
+                return
         _run(self.code, b"rank_warp" if lanes == WARP else b"rank_forces",
-             (Y, self.near, self.around, *self.fixed, g, self.radius, lack),
-             (self.rows, self.first, m, w, self.ranked, sizes, self.middle, _ENTROPY), self.rows * lanes)
+             (Y, self.near, self.around, *self.fixed, g, self.radius, lack), numbers, self.rows * lanes)
 
     def mean_around(self, x: xp.Tensor, step: int = 1 << 20) -> xp.Tensor:
         """For every row the mean of x over the rows up to the edge of its largest disc."""
@@ -278,6 +309,10 @@ class _Recall:
         ranks = xp.tensor([-1, *self.columns, tail], device=x.device, dtype=x.dtype)
         share = 0.5 * (ranks[2:] - ranks[:-2])                                           # the ranks that every column stands for
         share, out = share / share.sum(), xp.empty_like(x)
+        if not x.is_cuda and xp.is_tensor(self.around):
+            from . import _host
+            if _host.run("mean_value", (x, self.around, share, out), ()):
+                return out
         if not xp.is_tensor(self.around):
             xp.cuda.synchronize(x.device)                                             # the device may still be writing the table
         for a in range(0, len(x), step):
@@ -293,13 +328,19 @@ def _climb(y: xp.Tensor, terms: list, epochs: int, copied: xp.Tensor | None = No
         return False
     g, typical, search = xp.zeros_like(y), 0.0, {steps * z // _LISTS for z in range(_LISTS)}
     room = wanted = lack = None
+    tables = [None] * len(terms)
+    if not y.is_cuda:
+        from ._host.ops import pack_map, rank_layout
+        tables = [rank_layout(t.near, len(t.columns), t.first) for t, _ in terms]
     for step in range(steps):
-        for term, at in terms:
+        for j, (term, at) in enumerate(terms):
             if step in search:
                 term.search(at)
+                if tables[j] is not None and not pack_map(tables[j], term.around, term.first):
+                    tables[j] = None
                 if room is not None:
                     wanted = term.mean_around(room)
-            term.forces(at, g, lack)
+            term.forces(at, g, lack, tables[j])
         radius = terms[0][0].radius
         if step == 0:
             typical = float(radius.median())
@@ -312,6 +353,11 @@ def _climb(y: xp.Tensor, terms: list, epochs: int, copied: xp.Tensor | None = No
         if copied is not None:
             radius = radius * (1.0 - copied)
         _run(terms[0][0].code, b"rank_step", (y, g, radius), (len(y), typical, _RATE * (1.0 - step / steps)), len(y))
+        if y.is_cuda and xp.native() and keep and steps > 1:
+            from ._native.epochs import finish
+            finish(terms[0][0], y, g, typical, room, wanted, lack,
+                   [_RATE * (1.0 - i / steps) for i in range(steps)], search)
+            break
     return True
 
 
@@ -360,4 +406,4 @@ def join(Y: xp.Tensor, new: xp.Tensor, near: xp.Tensor, among: xp.Tensor, k: int
 
 def _run(code, name, tensors, scalars, N):
     if not _launch_ex(code, name, tensors, scalars, (N + 127) // 128, 128):
-        raise RuntimeError("MERIDIAN needs cuda-bindings to optimise every row on a GPU")
+        raise RuntimeError("MERIDIAN needs the CUDA driver runtime to optimise every row on a GPU")

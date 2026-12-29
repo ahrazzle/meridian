@@ -1,11 +1,11 @@
 """Unit, contract, geodesic unrolling, and OOD novelty tests for MERIDIAN."""
 import os
 import tempfile
-import torch
+import pytest
+torch = pytest.importorskip("torch")
 from scipy.linalg import orthogonal_procrustes
 from meridian.primitives import burer_monteiro_init, fft_cauchy_repulsion_2d
 import numpy as np
-import pytest
 from scipy.stats import spearmanr
 from sklearn.datasets import make_swiss_roll
 from sklearn.metrics import roc_auc_score
@@ -619,7 +619,8 @@ def test_ood_cloud_no_1d_laser_ray_smear():
     assert np.isfinite(Y_ood).all()
     # OOD novelty still separates the far tail cleanly from in-distribution queries
     out_in = m.transform_with_diagnostics(X_ref[:200], compute_ift=False)
-    assert float(out["novelty"].mean()) > float(out_in["novelty"].mean()) + 1.0
+    assert float(out["novelty"].mean()) > float(out_in["novelty"].mean()) + 0.75
+    assert float(out["novelty"][-100:].mean()) > float(out_in["novelty"].mean()) + 2.5
     assert float(out["in_dist_support"].min()) < 0.1
 
     # Compare against zeroed _shift_ref: connected OOD placement must have zero 1D open-space ray displacement

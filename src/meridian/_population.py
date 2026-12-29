@@ -20,7 +20,7 @@ from . import _arrays as xp
 def _dsum(t: xp.Tensor) -> xp.Tensor:
     if t.is_cuda:
         return t.sum()
-    from ._cpu import det_sum
+    from ._host.ops import det_sum
     return det_sum(t)
 
 
@@ -75,6 +75,12 @@ def compute_patch_moments_x(
             xp.zeros((L,), device=dev, dtype=xp.float64),
         )
     idx_l, W, q, z0 = _moment_basis(X_t, lm_idx, B_vals, L)
+    if X_t.device.type == "cpu":
+        from . import _host
+        if _host.available():
+            z, v = xp.empty_like(z0), xp.empty_like(q)
+            if _host.run("patch_moments", (X_t, idx_l, W, q, z0, z, v), (chunk,)):
+                return z, v, q
     d_sum = xp.zeros((L, D), device=dev, dtype=xp.float64)
     K = int(idx_l.shape[1])
     for a in range(0, N, chunk):
@@ -137,11 +143,15 @@ def _streamed_hist_stats(
         xmax = max(xmax, float(vals.max().item()))
         step = max(1, int(vals.numel()) // per_chunk)
         samples.append(vals[::step].double())
+        del vals
         wt = (p_row[a:b].unsqueeze(1) * q_lm.unsqueeze(0)) * mk.double()
         t64 = tile.double().clamp_min(0.0)
         s_raw += float(_dsum(wt * t64.sqrt()).item())
         s_raw2 += float(_dsum(wt * t64).item())
         s_w += float(_dsum(wt).item())
+        # The three whole-tile sums are complete. Never retain their
+        # operands while allocating the next tile or the bin histogram.
+        del wt, t64
     if s_w <= 0.0 or xmax <= xmin:
         return None
     mu_r = s_raw / s_w
@@ -161,8 +171,10 @@ def _streamed_hist_stats(
             continue
         u = xp.log1p((tile[mk].double() - xmin).clamp_min(0.0) / sc_val)
         bi = (u * inv_u).floor().long().clamp(0, n_bins - 1)
+        del u
         wt = (p_row[a:b].unsqueeze(1) * q_lm.unsqueeze(0))[mk]
         hist.scatter_add_(0, bi, wt)
+        del wt, bi
     cdf = (xp.cumsum(hist, dim=0) - 0.5 * hist) / s_w
     mu_m = float(_dsum(hist * cdf).item()) / s_w
     sd_m = math.sqrt(max(float(_dsum(hist * (cdf - mu_m).square()).item()) / s_w, 0.0))
@@ -241,11 +253,12 @@ def _build_single_target(
                 xc = xb.float() - mu_0
                 x2 = (xc * xc).sum(dim=1, keepdim=True)
                 if xb.device.type == "cpu":
-                    from ._cpu import mm_bt
+                    from ._host.ops import mm_bt
                     ac = mm_bt(xc, z_c)
                 else:
                     ac = xc @ z_c.T
                 A = (x2 + z2_v.unsqueeze(0) - 2.0 * ac).clamp_min(0.0).sqrt()
+                del ac, xc, x2
             if has_geo and d2_pt is not None and a_cond is not None and alpha_pt is not None:
                 G = xp.zeros((b - a, L), device=dev, dtype=xp.float64)
                 ib = idx_l[a:b]
@@ -255,7 +268,9 @@ def _build_single_target(
                 G.clamp_min_(0.0).sqrt_()
                 ap = 0.5 * (alpha_pt[a:b].double().unsqueeze(1) + a_cond.unsqueeze(0))
                 A = A.double() + ap * (G - A.double())
+                del G, ap
             buf_col[:, a:b] = A.float().T
+            del A
 
     def _tile_h(a: int, b: int):
         if not has_geo or a_cond is None or alpha_pt is None:
@@ -364,20 +379,25 @@ def _build_single_target(
             zr = (tile.clamp_min(0.0).sqrt() - st["mu_r"]) / st["sd_r"] if st["sd_r"] > 0.0 else xp.zeros_like(tile)
             u = xp.log1p((tile - st["xmin"]).clamp_min(0.0) / st["sc"])
             bi = (u * st["inv_u"]).floor().long().clamp(0, st["n_bins"] - 1)
+            del u
             zm = (
                 (st["cdf"].index_select(0, bi.reshape(-1)).view_as(tile) - st["mu_m"]) / st["sd_m"]
                 if st["sd_m"] > 0.0
                 else xp.zeros_like(tile)
             )
+            del bi, tile
             hv = _tile_h(a, b)
             bl = (1.0 - hv) * zr + hv * zm
+            del hv, zr, zm
             wt = (p_n[a:b].unsqueeze(1) * q_n.unsqueeze(0)) * mk.double()
             s_b += float(_dsum(wt * bl).item())
             s_b2 += float(_dsum(wt * bl.square()).item())
+            del wt
             if c_id is None:
                 buf_col[:, a:b] = xp.where(mk, bl, xp.zeros_like(bl)).float().T
             else:
                 buf_col[:, a:b] = xp.where(mk.T, bl.float().T, buf_col[:, a:b])
+            del bl
         mu_b = s_b / st["s_w"]
         sd_b = math.sqrt(max(s_b2 / st["s_w"] - mu_b * mu_b, 0.0))
         for a in range(0, N, chunk):
@@ -491,15 +511,10 @@ def _fiedler_cheeger_split(Wa: np.ndarray, da: np.ndarray, *, det: bool = False)
     inv_sd = 1.0 / np.sqrt(da)
     Lsym = np.eye(len(da), dtype=np.float64) - (inv_sd[:, None] * Wa) * inv_sd[None, :]
     if det:
-        from ._cpu import det_eigh
+        from ._host.ops import det_eigh
         ev_t, evec_t = det_eigh(xp.as_tensor(Lsym, dtype=xp.float64))
         lam2 = max(0.0, float(ev_t[1].item()))
         v1 = evec_t[:, 1].numpy()
-    elif len(da) >= 32:
-        from scipy.linalg import eigh as sp_eigh
-        ev, evec = sp_eigh(Lsym, subset_by_index=[1, 1], driver="evr")
-        lam2 = max(0.0, float(ev[0]))
-        v1 = evec[:, 0]
     else:
         ev, evec = np.linalg.eigh(Lsym)
         lam2 = max(0.0, float(ev[1]))
@@ -546,14 +561,25 @@ def spectral_component_partition(
     sqrt(R_c / R_pool) matching |dA / dY| ~ R^(-1/2). Isolated zero-degree patches
     receive label -1 in sub-levels. At most _MAX_BLEND_DEPTHS levels are emitted.
     """
-    from scipy.sparse import csr_matrix
-    from scipy.sparse.csgraph import connected_components
+    from ._patch_graph import components
     full_level = [{"n_comp": 1, "cp": None, "cl": None, "comp_w": None, "pt_w": None}]
     if N == 0 or L == 0 or (patch_w is None and edge_src.numel() == 0):
         return full_level
     dev = lm_idx.device
     pa = lm_idx[:, 0].long()
-    if patch_w is None:
+    if patch_w is None and not pa.is_cuda:
+        # Feed the ordered edge stream to add.at once, retaining only
+        # the L by L summary. Repeated endpoints must not be coalesced.
+        W = np.zeros((L, L), np.float64)
+        src, dst, weight = edge_src.numpy(), edge_dst.numpy(), edge_w.numpy()
+        patch = pa.numpy()
+        tile = (1 << 20) // (2 * patch.itemsize)
+        for i in range(0, len(src), tile):
+            sl = slice(i, i + tile)
+            np.add.at(W, (patch[src[sl].astype(np.intp, copy=False)],
+                          patch[dst[sl].astype(np.intp, copy=False)]), weight[sl])
+        np.fill_diagonal(W, 0)
+    elif patch_w is None:
         u = pa.index_select(0, edge_src.long())
         v = pa.index_select(0, edge_dst.long())
         ok = u != v
@@ -600,7 +626,7 @@ def spectral_component_partition(
         return [{"n_comp": 0, "cp": cp_t, "cl": cl_t, "comp_w": None, "pt_w": None}]
     if len(act) < _MIN_SPLIT_PATCHES or scale_mult <= 0.0:
         # Still run exact connected components on tiny graphs (e.g. 2 disconnected pairs of 2 patches)
-        nc_s, lab_s = connected_components(csr_matrix(W[np.ix_(act, act)] > 0.0), directed=False)
+        nc_s, lab_s = components(len(act), *np.nonzero(np.triu(W[np.ix_(act, act)] > 0.0, 1)))
         if nc_s <= 1:
             return full_level
         cl_np = np.full((L,), -1, dtype=np.int32)
@@ -632,7 +658,7 @@ def spectral_component_partition(
         if len(na) == 0:
             return
         Wa = W[np.ix_(na, na)]
-        nc_s, lab_s = connected_components(csr_matrix(Wa > 0.0), directed=False)
+        nc_s, lab_s = components(len(na), *np.nonzero(np.triu(Wa > 0.0, 1)))
         if nc_s > 1:
             # Disconnected components split at the same depth (zero extra buffer) and still recurse internally for weak bridges!
             for ci in range(nc_s):
@@ -738,7 +764,7 @@ def build_population_state(
                 xc = xb.float() - mu_0
                 x2 = (xc * xc).sum(dim=1, keepdim=True)
                 if xb.device.type == "cpu":
-                    from ._cpu import mm_bt
+                    from ._host.ops import mm_bt
                     ac0 = mm_bt(xc, z_c)
                 else:
                     ac0 = xc @ z_c.T
@@ -820,6 +846,16 @@ def compute_patch_moments_y_torch(
 ) -> tuple[xp.Tensor, xp.Tensor]:
     """Compute unweighted patch centroids Z (L, D) and t_var * v + b2 (L,) in pure PyTorch."""
     L, D = int(inv_cnt.shape[0]), int(Y.shape[1])
+    # Preserve the order of both column-wise scatters. A centered second
+    # pass is necessary: E(Y²)-E(Y)² loses the radius of displaced patches.
+    if Y.device.type == "cpu" and D == 3 and Y.dtype == xp.float32:
+        from . import _host
+        if _host.available():
+            z = np.empty((L, D), dtype=np.float32)
+            v = np.empty(L, dtype=np.float32)
+            arrays = (Y.numpy(), lm_idx.numpy(), B_vals.numpy(), inv_cnt.numpy(), z, v)
+            if _host.invoke("patch_moments3", arrays, (t_var, b2)):
+                return xp.from_numpy(z), xp.from_numpy(v)
     Z = xp.zeros((L, D), device=Y.device, dtype=xp.float32)
     idx_l = lm_idx.long()
     K = int(idx_l.shape[1])

@@ -94,10 +94,11 @@ def _device_centers(x, first, count, alpha, generator):
 
 
 def _patch_scores(x, centroids, norms):
-    x2 = (x * x).sum(1)
     if xp.native() and x.is_cuda and x.dtype == xp.float32:
         from ._native.products import center_distances
-        return center_distances(x, centroids, x2, norms, kind="sample")
+        from ._native.reduce import square_sum
+        return center_distances(x, centroids, square_sum(x, x.dtype), norms, kind="sample")
+    x2 = (x * x).sum(1)
     return x2[:, None] + norms[None] - 2.0 * (x @ centroids.T)
 
 
@@ -129,7 +130,7 @@ def density_tempered_seeding(
     is_cuda = dev.type == "cuda"
     with xp.no_grad():
         if dev.type == "cpu":
-            from ._cpu import draw_centers
+            from ._host.ops import draw_centers
             chosen = draw_centers(X_sub, first, M0, alpha, gen)
         else:
             chosen = _device_centers(X_sub, first, M0, alpha, gen)
@@ -138,7 +139,9 @@ def density_tempered_seeding(
 
         if n_lloyd > 0:
             if is_cuda:
-                x_sub64 = X_sub.double()
+                # Native indexed addition casts the scalar to the destination
+                # precision before the atomic update, not after it.
+                values = X_sub if xp.native() else X_sub.double()
                 ones64 = xp.ones(Ns, device=dev, dtype=xp.float64)
                 for _ in range(n_lloyd):
                     c_norm = (centroids * centroids).sum(dim=1)
@@ -149,7 +152,7 @@ def density_tempered_seeding(
                         a_all[i:i + 32768] = d2.argmin(dim=1)
                     sums = xp.zeros((M0, D), device=dev, dtype=xp.float64)
                     counts = xp.zeros(M0, device=dev, dtype=xp.float64)
-                    sums.index_add_(0, a_all, x_sub64)
+                    sums.index_add_(0, a_all, values)
                     counts.index_add_(0, a_all, ones64)
                     nonempty = counts > 0
                     c_new = centroids.double()
@@ -161,11 +164,12 @@ def density_tempered_seeding(
                 for _ in range(n_lloyd):
                     c_norm = (centroids * centroids).sum(dim=1)
                     a_all = xp.empty(Ns, device=dev, dtype=xp.long)
-                    from ._cpu import addmm_bt
+                    from ._host.ops import addmm_bt, project_patches
                     for i in range(0, Ns, 4096):
                         xb = X_sub[i:i + 4096]
-                        d2 = addmm_bt(c_norm, xb, centroids, alpha=-2.0)
-                        a_all[i:i + 4096] = d2.argmin(dim=1)
+                        pair = project_patches(xb, centroids, c_norm)
+                        a_all[i:i + 4096] = (pair[1] if pair is not None else
+                                             addmm_bt(c_norm, xb, centroids, alpha=-2.0).argmin(dim=1))
                     sums_cpu = xp.zeros((M0, D), dtype=xp.float64)
                     counts_cpu = xp.zeros(M0, dtype=xp.float64)
                     sums_cpu.index_add_(0, a_all, x_sub_cpu64)
@@ -182,8 +186,9 @@ def density_tempered_seeding(
         for i in range(0, N, bs):
             xb = X[i:i + bs]
             if dev.type == "cpu":
-                from ._cpu import addmm_bt
-                md2, a = addmm_bt(c_norm, xb, centroids, alpha=-2.0).min(dim=1)
+                from ._host.ops import addmm_bt, project_patches
+                pair = project_patches(xb, centroids, c_norm)
+                md2, a = pair if pair is not None else addmm_bt(c_norm, xb, centroids, alpha=-2.0).min(dim=1)
                 md2.add_(xb.square().sum(dim=1))
             else:
                 d2 = _patch_scores(xb, centroids, c_norm)
@@ -214,14 +219,18 @@ def build_soft_barycenter_weights(
     with xp.no_grad():
         _mm_bt = None
         if dev.type == "cpu":
-            from ._cpu import mm_bt as _mm_bt
+            from ._host.ops import mm_bt as _mm_bt, project_patches
         for i in range(0, N, bs):
             xb = X[i:i + bs]
-            if _mm_bt is None:
-                d2 = xp.clamp(_patch_scores(xb, centroids, c_norm), min=0.0)
+            pair = project_patches(xb, centroids, c_norm, k_eff) if _mm_bt is not None and k_eff else None
+            if pair is not None:
+                vals, idx = pair
             else:
-                d2 = xp.clamp((xb * xb).sum(1, keepdim=True) + c_norm.unsqueeze(0) - 2.0 * _mm_bt(xb, centroids), min=0.0)
-            vals, idx = xp.topk(d2, k=k_eff, dim=1, largest=False, sorted=True)
+                if _mm_bt is None:
+                    d2 = xp.clamp(_patch_scores(xb, centroids, c_norm), min=0.0)
+                else:
+                    d2 = xp.clamp((xb * xb).sum(1, keepdim=True) + c_norm.unsqueeze(0) - 2.0 * _mm_bt(xb, centroids), min=0.0)
+                vals, idx = xp.topk(d2, k=k_eff, dim=1, largest=False, sorted=True)
             d = xp.sqrt(vals)
             d0 = d[:, 0:1]
             sigma = xp.clamp(d[:, -1:] - d0, min=1e-6)
@@ -268,7 +277,7 @@ def ivf_knn(
 
     with xp.no_grad():
         if use_cpu_ivf:
-            from ._cpu import ivf_knn as _cpu_ivf_knn
+            from ._spatial_cpu import ivf_knn as _cpu_ivf_knn
             return _cpu_ivf_knn(
                 X, centroids, assign, Q_t, k_eff, min(n_probe, len(centroids)),
                 exclude_self and not query_mode,
@@ -323,7 +332,7 @@ def ivf_knn(
                     near_ids = xp.nonzero(~far_mask, as_tuple=False).squeeze(1)
                     _addmm = _mm = None
                     if dev.type == "cpu":
-                        from ._cpu import addmm_bt as _addmm, mm_bt as _mm
+                        from ._host.ops import addmm_bt as _addmm, mm_bt as _mm
                     if near_ids.numel() > 0:
                         d2_n = (xp.addmm(x_norm, qb[near_ids], X.T, alpha=-2.0) if _addmm is None else _addmm(x_norm, qb[near_ids], X, alpha=-2.0)).add_(qnb[near_ids, None]).clamp_min_(0.0)
                         vals_n, idx_n = xp.topk(d2_n, k=k_eff, dim=1, largest=False)
@@ -350,7 +359,7 @@ def ivf_knn(
                         knn_dists[i + far_ids[a:b]] = xp.linalg.vector_norm(diff, dim=-1).clamp_max(f_max).to(knn_dists.dtype)
                     continue
             if dev.type == "cpu":
-                from ._cpu import addmm_bt
+                from ._host.ops import addmm_bt
                 d2 = addmm_bt(x_norm, qb, X, alpha=-2.0).add_(qnb[:, None]).clamp_min_(0.0)
             else:
                 d2 = xp.addmm(x_norm, qb, X.T, alpha=-2.0).add_(qnb[:, None]).clamp_min_(0.0)
@@ -555,7 +564,7 @@ def _snn_cosine_overlap(
     N, k_all = int(knn_idx.shape[0]), int(knn_idx.shape[1])
     dev = knn_idx.device
     if dev.type == "cpu":
-        from ._cpu import snn_cosine_cpu
+        from ._spatial_cpu import snn_cosine_cpu
         return snn_cosine_cpu(knn_idx, p_mat, valid)
 
     p_clean = xp.where(valid, p_mat.float(), xp.zeros_like(p_mat, dtype=xp.float32)) if valid is not None else p_mat.float()
@@ -626,13 +635,33 @@ def calibrate_hybrid_affinities(
     perp = float(3 * kl) if perplexity is None else float(perplexity)
 
     with xp.no_grad():
+        # A complete shell on host fits the same calibrated geometry as
+        # the compact graph. The general path also supports invalid slots,
+        # arbitrary widths and other floating-point formats.
+        tiled = (dev.type == "cpu" and valid is None and knn_dists.dtype == np.float32
+                 and N > 0 and 0 < kl <= k_all <= xp.SEARCH_WIDTH
+                 and knn_dists.numpy().min() >= 0 and np.isfinite(knn_dists.numpy().max()))
+
+        def local(d):
+            if tiled:
+                from ._calibrate_cpu import solve_rows
+                return solve_rows(d, math.log2(max(kl, 2)), False)
+            return calibrate_local_affinities(d, valid=v_loc)[1:]
+
+        def gaussian(d, target):
+            if tiled:
+                from ._calibrate_cpu import solve_rows
+                h = math.log(max(min(target, k_all - 1), 1.0))
+                return solve_rows(d, h, True)
+            return _bisect_gaussian_shell(d, target, valid=valid)
+
         # 1. Raw local sigma_local on unscaled knn_dists[:, :kl] for OOD/transform calibration.
         v_loc = valid[:, :kl] if valid is not None else None
-        _, sigma_loc, p_loc_raw = calibrate_local_affinities(knn_dists[:, :kl], valid=v_loc)
+        sigma_loc, p_loc_raw = local(knn_dists[:, :kl])
 
         # 2. Scale-invariant SNN cosine rescaling: d_eff = d / clamp(S_ij, 1e-6)^0.25.
         if k_all >= 2 and N >= 2:
-            p_init = _bisect_gaussian_shell(knn_dists, perp_init, valid=valid)
+            p_init = gaussian(knn_dists, perp_init)
             S_ij = _snn_cosine_overlap(knn_idx, p_init, valid=valid)
             del p_init
             # Normalize per-row distances into [0, 1] before dividing by S_ij^0.25 so
@@ -645,11 +674,11 @@ def calibrate_hybrid_affinities(
             del S_ij, d_clean, dm_row, dm_safe, d_norm
             if valid is not None:
                 d_eff = xp.where(valid, d_eff, xp.zeros_like(d_eff))
-            _, _, p_loc_raw = calibrate_local_affinities(d_eff[:, :kl], valid=v_loc)
-            p_gauss = _bisect_gaussian_shell(d_eff, perp, valid=valid)
+            _, p_loc_raw = local(d_eff[:, :kl])
+            p_gauss = gaussian(d_eff, perp)
             del d_eff
         else:
-            p_gauss = _bisect_gaussian_shell(knn_dists, perp, valid=valid)
+            p_gauss = gaussian(knn_dists, perp)
 
         p_loc = p_loc_raw / p_loc_raw.sum(dim=1, keepdim=True).clamp_min(1e-12)
         p_gauss.mul_(1.0 - mix)
@@ -706,7 +735,7 @@ def calibrate_hybrid_affinities(
         if edge_w.is_cuda:
             edge_w = edge_w / edge_w.sum().clamp_min(1e-12)
         else:
-            from ._cpu import det_sum
+            from ._host.ops import det_sum
             edge_w = edge_w / det_sum(edge_w).clamp_min(1e-12)
     return edge_src, edge_dst, edge_w, sigma_loc
 
@@ -734,7 +763,7 @@ def burer_monteiro_init(
             w = xp.full((M0,), 1.0 / M0, device=dev, dtype=xp.float32)
 
         if dev.type == "cpu":
-            from ._cpu import det_sum, mm_bt
+            from ._host.ops import det_sum, mm_bt
             row_mean = mm_bt(D2, w.unsqueeze(0)).squeeze(1)
             total_mean = det_sum(w * row_mean)
         else:
@@ -757,7 +786,7 @@ def burer_monteiro_init(
 
         if init == "pca":
             if dev.type == "cpu":
-                from ._cpu import det_eigh
+                from ._host.ops import det_eigh
                 evals, evecs = det_eigh(G_norm)
             else:
                 evals, evecs = xp.linalg.eigh(G_norm)
@@ -796,7 +825,7 @@ def burer_monteiro_init(
 
         z_norm = (Z * Z).sum(dim=1)
         if dev.type == "cpu":
-            from ._cpu import mm_bt
+            from ._host.ops import mm_bt
             z_dots = mm_bt(Z, Z)
         else:
             z_dots = Z @ Z.T
@@ -824,7 +853,7 @@ def robust_quantile_bounds(Y: xp.Tensor, q: float = 0.001) -> tuple[xp.Tensor, x
             from ._cpu import mesh_limits
             lim = mesh_limits(Y, q=q)
             return lim[0], lim[1]
-        from ._cpu import mesh_limits_3d
+        from ._spatial_cpu import mesh_limits_3d
         lim = mesh_limits_3d(Y, q=q)
         return lim[0], lim[1]
     rank = q * (N - 1)

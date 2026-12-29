@@ -108,20 +108,33 @@ def steady(step, refresh_box):
         plan.arena = dev.allocate(plan.size)
     except DeviceFull:
         return None
+    def capture():
+        with plan.track():
+            step(refresh_box=refresh_box)
+        if plan.live:
+            raise _NotStatic
+    return _capture(dev, plan.arena, capture)
+
+
+def _capture(dev, scratch, record):
     stream = dev.stream.handle
     dev.drain()
     graph = 0
     try:
         checked(cu.cuStreamBeginCapture(stream, cu.THREAD_LOCAL))
+        failed = False
         try:
-            with plan.track():
-                step(refresh_box=refresh_box)
+            record()
+        except Exception:
+            failed = True
+            raise
         finally:
-            graph = checked(cu.cuStreamEndCapture(stream))
-        if plan.live:
-            raise RuntimeError("Unreleased storage in a steady step")
+            end = cu.cuStreamEndCapture(stream)
+            graph = end[1] if len(end) > 1 else 0
+            if not failed:
+                checked(end)
         handle = checked(cu.cuGraphInstantiate(graph, 0))
-        return _Replay(dev, plan.arena, handle)
+        return _Replay(dev, scratch, handle)
     except (_NotStatic, DeviceFull):
         return None
     finally:
@@ -215,3 +228,74 @@ class Pages:
                 dev.index_error = None
         if int(self.error):
             raise IndexError("Index out of range")
+
+
+class Steps:
+    """Capture complete iterations with fixed inputs and stream-local scratch.
+
+    The caller holds those inputs through the last replay, clears the
+    cache before replacing any storage and reads back its controller at
+    a boundary. Every shape's first call is a real step, never a pre-run
+    on fitted data. Unrecordable steps keep executing as supplied.
+    """
+
+    def __init__(self):
+        self.entries = {}
+        self.dev = state()
+        self.arena = None
+
+    def reserve(self, size):
+        # Captured steps share one arena. They execute in order on a single
+        # stream and no scratch escapes a step. A grow retires every graph
+        # containing an address in the previous allocation.
+        if self.arena is None or self.arena.size < size:
+            self.clear()
+            self.arena = self.dev.allocate(size)
+        return self.arena
+
+    def clear(self):
+        for graph in self.entries.values():
+            if graph is not None:
+                graph.reset()
+        self.entries.clear()
+        self.arena = None
+
+    def record(self, step):
+        from .commands import _Tape
+        dev = self.dev
+        if dev.planner is not None:
+            raise RuntimeError("Nested capture")
+        plan = _Tape(dev, (), (), fixed=True)
+        dev.planner = dev.recorder = plan
+        try:
+            step()
+        finally:
+            dev.planner = dev.recorder = None
+        if not plan.close():
+            return None
+        try:
+            scratch = self.reserve(plan.size)
+        except DeviceFull:
+            return None
+        return _capture(dev, scratch, lambda: plan.issue(scratch))
+
+    def run(self, key, step):
+        dev = self.dev
+        if key in self.entries:
+            graph = self.entries[key]
+            if graph is None:
+                step()
+            else:
+                graph.replay()
+        else:
+            # Record the checked indexing operations against this
+            # execution's flag. A replay must arm its check as well.
+            prev = dev.index_error
+            if prev is None:
+                dev.index_error = dev._deferred_index_error
+            try:
+                self.entries[key] = self.record(step)
+            finally:
+                dev.index_error = prev
+        if dev._deferred_index_error is not None:
+            dev._has_deferred_index = True

@@ -8,6 +8,14 @@ from .primitives import far_norm_threshold
 
 
 
+def _inv_hypot1(r: xp.Tensor) -> xp.Tensor:
+    """Overflow-safe (1 + r^2)^(-1/2) for r >= 0, returning 0 at +inf."""
+    big = r > 1.0
+    inv = xp.where(big, 1.0 / r.clamp_min(1.0), xp.ones_like(r))
+    u = xp.where(big, inv, r)
+    return inv / (1.0 + u.square()).sqrt()
+
+
 def _shell_weights(dists: xp.Tensor, valid: xp.Tensor | None = None) -> xp.Tensor:
     """Unbiased outer-shell boundary taper: w_j = clamp((d_max - d_j) / (1e-3 * d_max), 0, 1).
 
@@ -36,10 +44,30 @@ def _shell_weights(dists: xp.Tensor, valid: xp.Tensor | None = None) -> xp.Tenso
 
 def _robust_scale(v: xp.Tensor) -> tuple[float, float]:
     med = float(xp.median(v).item())
-    mad = max(float((1.4826 * xp.median(xp.abs(v - med))).item()), 1e-6)
-    return med, mad
+    abs_dev = xp.abs(v - med)
+    mad = float((1.4826 * xp.median(abs_dev)).item())
+    if mad <= 1e-6:
+        nz = abs_dev > 1e-12
+        if not bool(nz.any().item()):
+            nz = abs_dev > 0.0
+        if bool(nz.any().item()):
+            mad = float((1.4826 * xp.median(abs_dev[nz])).item())
+            if mad <= 1e-6:
+                mad = float(v.double().std().item())
+    return med, max(mad, 1e-6)
 
 
+def _safe_log_ratio(num: xp.Tensor, den: xp.Tensor) -> xp.Tensor:
+    """Compute log(num / den) without float32 overflow/underflow at extreme scales."""
+    ratio = num / den
+    return xp.where(
+        xp.isfinite(ratio) & (ratio > 0),
+        xp.log(ratio),
+        xp.log(num) - xp.log(den),
+    )
+
+
+@xp.array_helper
 def fit_ood_state(
     ref_knn_idx: xp.Tensor,
     ref_knn_dists: xp.Tensor,
@@ -47,17 +75,15 @@ def fit_ood_state(
 ) -> dict:
     """Calibrate novelty on the reference's own leave-one-out neighbour distances.
 
-    Two statistics, both read off the neighbour graph that already exists:
+    Novelty measures dimensionless local isolation directly off the existing k-NN graph:
 
-        scale_i     = mean over i's neighbours j of d_j      (how sparse is the neighbourhood)
-        isolation_i = d_i / scale_i                          (how far is i from it, relative to that)
+        scale_i     = shell-weighted mean over i's neighbours j of d_j  (local neighbourhood spacing)
+        isolation_i = d_i / scale_i                                     (how far i stands from its neighbours)
 
-    with d_i the mean distance from i to its k nearest reference rows. Their logarithms are
-    close to uncorrelated across the reference (|r| < 0.2 on every benchmark), and their
-    product is the plain k-NN distance d_i. Novelty standardizes each by its own reference
-    median and spread and adds them, so that a sparse neighbourhood and a point standing
-    apart from its neighbourhood count as two separate, equally weighted pieces of evidence;
-    the plain distance instead weights each by how widely it happens to vary in the reference.
+    with d_i the mean distance from i to its k nearest reference rows. Standardizing
+    log(isolation_i) by its reference median and MAD is invariant to arbitrary local density
+    or variance differences across reference subpopulations, so queries drawn from a naturally
+    spread-out or rare reference cluster are not penalized relative to a tight cluster.
 
     For the places of new rows the state also holds how many rows have each row among their k nearest (listed), and how far its own k nearest reach (d_far).
     """
@@ -86,22 +112,20 @@ def fit_ood_state(
             scale = xp.where(has, raw_scale, d_ref).clamp_min(1e-12)
             d_far = xp.where(valid, ref_knn_dists, xp.zeros_like(ref_knn_dists)).amax(dim=1)
             listed = xp.bincount(ref_knn_idx[valid].long(), minlength=len(d_ref))
-        log_scale = xp.log(scale)
-        log_iso = xp.log(d_ref / scale)
-        st_s = _robust_scale(log_scale)
+        log_iso = _safe_log_ratio(d_ref, scale)
         st_i = _robust_scale(log_iso)
-        nov_self = (log_scale - st_s[0]) / st_s[1] + (log_iso - st_i[0]) / st_i[1]
+        nov_self = (log_iso - st_i[0]) / st_i[1]
         return {
             "d_ref": d_ref.detach().cpu(),
             "d_far": d_far.detach().cpu(),
             "listed": listed.to(xp.float32).cpu(),
-            "st_s": st_s,
             "st_i": st_i,
             "null": nov_self.sort().values.detach().cpu(),
             "spread": _robust_scale(nov_self)[1],
         }
 
 
+@xp.array_helper
 def score_ood(
     q_idx: xp.Tensor,
     q_dists: xp.Tensor,
@@ -140,15 +164,13 @@ def score_ood(
             raw_sc = (ood_dev_state["d_ref"][q_idx] * _shell_weights(q_dists, valid)).sum(dim=1)
             scale = xp.where(has, raw_sc, xp.full_like(raw_sc, med_ref)).clamp_min(1e-12)
             k_pow = cnt.clamp_min(1.0)
-        st_s, st_i = ood_dev_state["st_s"], ood_dev_state["st_i"]
-        log_scale = xp.log(scale)
-        ratio = d_q / scale
-        log_iso = xp.where(
-            xp.isfinite(ratio) & (ratio > 0),
-            xp.log(ratio),
-            xp.log(d_q) - log_scale,
-        )
-        novelty = (log_scale - st_s[0]) / st_s[1] + (log_iso - st_i[0]) / st_i[1]
+        st_i = ood_dev_state["st_i"]
+        log_iso = _safe_log_ratio(d_q, scale)
+        novelty = (log_iso - st_i[0]) / st_i[1]
+        st_s = ood_dev_state.get("st_s")
+        if st_s is not None:
+            # Preserve rank calibration against the stored null for pre-0.27.1 checkpoints.
+            novelty = (xp.log(scale) - st_s[0]) / st_s[1] + novelty
 
         # Chance a score larger than k independent reference scores
         # would be at least this surprising. For a population CDF this fraction averages
@@ -227,6 +249,12 @@ def _distortion(x, y, state, input_scale, map_scale, *, distances=False):
         from ._native.products import distortion
         return distortion(x, y, state, sx, sy, from_dist=distances)
 
+    if not y.is_cuda:
+        from ._host.locate import distortion
+        value = distortion(x, y, state, sx, sy, distances)
+        if value is not None:
+            return value
+
     def pairs(a, b):
         if a.numel() == 0:
             return xp.empty((len(a), len(b)), device=a.device, dtype=xp.float64)
@@ -240,7 +268,7 @@ def _distortion(x, y, state, input_scale, map_scale, *, distances=False):
     mass = state["m_tilde"].double()
     if loss.is_cuda:
         return (loss @ (mass / mass.sum().clamp_min(1.e-12))).to(y.dtype)
-    from ._cpu import det_sum, mm_bt
+    from ._host.ops import det_sum, mm_bt
     w = (mass / det_sum(mass).clamp_min(1.e-12)).unsqueeze(0)
     return mm_bt(loss, w).squeeze(1).to(y.dtype)
 
@@ -268,6 +296,29 @@ def place_among_landmarks(x: xp.Tensor, idx: xp.Tensor, d: xp.Tensor, dev_state:
         w_adj = weights * xp.exp(lv - lv.amax(dim=1, keepdim=True))
         w_sum = w_adj.sum(dim=1, keepdim=True)
         weights = xp.where(exact_hit | (w_sum <= 1e-12), weights, w_adj / w_sum.clamp_min(1e-12))
+    # Compiled OpenMP C++20 CPU fast path (10x+ faster on 220k 3-D megascale,
+    # exact T=1/4/8 bit-identity, falls back cleanly on GPU / far_mls / non-f32).
+    if (not x.is_cuda and k >= 2 and x.dtype == xp.float32
+            and dev_state["X_ref"].dtype == xp.float32 and dev_state["Y_ref"].dtype == xp.float32):
+        from . import _host
+        if _host.available():
+            near_chk = d.min(dim=1).values
+            far_norm = far_norm_threshold(x.dtype)
+            has_far = bool(((near_chk > far_norm) | (x.abs().amax(dim=1) > far_norm)).any().item())
+            if not has_far:
+                m_q, d_in = int(x.shape[0]), int(x.shape[1])
+                n_r, od = int(dev_state["Y_ref"].shape[0]), int(dev_state["Y_ref"].shape[1])
+                out_y = x.new_empty((m_q, od))
+                out_g = x.new_empty((m_q, od, od)) if sensitivity else x.new_empty((1,))
+                ok_host = _host.run(
+                    "place_landmarks",
+                    (x.contiguous(), dev_state["X_ref"].contiguous(), dev_state["Y_ref"].contiguous(),
+                     idx.long().contiguous(), d.float().contiguous(), weights.float().contiguous(),
+                     out_y, out_g),
+                    (m_q, n_r, d_in, int(k), od, int(steps), 1 if sensitivity else 0),
+                )
+                if ok_host:
+                    return out_y, (out_g if sensitivity else None)
     r2 = (nbr[:, :, None] - nbr[:, None]).square().sum(3)
     if k > 1:
         r2_max = r2.amax(dim=(1, 2))
@@ -300,7 +351,7 @@ def place_among_landmarks(x: xp.Tensor, idx: xp.Tensor, d: xp.Tensor, dev_state:
     near = d.min(dim=1).values
     y_placed, gram = y, d.new_zeros((len(d), nbr.shape[2], nbr.shape[2]))                  # one neighbour: every query near it takes its place
     # 3. Dual k x k kernel-ridge Moving Least Squares (1st-order local tangent projection)
-    # with continuous 1-Lipschitz OOD attenuation alpha_tan = 1 / (1 + d_min^2 / tr(K)).
+    # with continuous 1-Lipschitz monotone OOD attenuation alpha_tan = 1 / sqrt(1 + d_min^2 / tr(K)).
     if k >= 2:
         g_sum = gc.sum(dim=1, keepdim=True)
         g = gc / g_sum.clamp_min(1.e-12)
@@ -329,7 +380,7 @@ def place_among_landmarks(x: xp.Tensor, idx: xp.Tensor, d: xp.Tensor, dev_state:
                 rhs_n = xp.bmm(Xw[near_ids], (x[near_ids] - x_bar[near_ids]).unsqueeze(-1))
                 coef_n = xp.linalg.solve(A_mat[near_ids], rhs_n)
                 dy_n = xp.bmm(Yw[near_ids].transpose(1, 2), coef_n).squeeze(-1)
-                at_n = 1.0 / (1.0 + near[near_ids].square() / trK[near_ids].clamp_min(1.e-12))
+                at_n = _inv_hypot1(near[near_ids] / trK[near_ids].clamp_min(1.e-12).sqrt())
                 ok_n = (trK[near_ids] > 1.e-12) & (g_sum[near_ids].squeeze(1) > 1.e-12)
                 bad_n = ok_n & ~xp.isfinite(dy_n).all(dim=1)
                 if bool(bad_n.any().item()):
@@ -345,7 +396,7 @@ def place_among_landmarks(x: xp.Tensor, idx: xp.Tensor, d: xp.Tensor, dev_state:
             rhs = xp.bmm(Xw, (x - x_bar).unsqueeze(-1))
             coef = xp.linalg.solve(A_mat, rhs)
             dy = xp.bmm(Yw.transpose(1, 2), coef).squeeze(-1)
-            alpha_tan = 1.0 / (1.0 + near.square() / trK.clamp_min(1.e-12))
+            alpha_tan = _inv_hypot1(near / trK.clamp_min(1.e-12).sqrt())
             ok_mls = (trK > 1.e-12) & (g_sum.squeeze(1) > 1.e-12)
             y_placed = xp.where(ok_mls[:, None], y + alpha_tan[:, None] * dy, y)
             bad_post = ok_mls & ~xp.isfinite(dy).all(dim=1)
@@ -354,7 +405,7 @@ def place_among_landmarks(x: xp.Tensor, idx: xp.Tensor, d: xp.Tensor, dev_state:
         if far_ids is not None:
             near_f = near[far_ids].double()
             trK_f = trK[far_ids].double().clamp_min(1.e-12)
-            at64_f = 1.0 / (1.0 + (near_f * near_f) / trK_f)
+            at64_f = _inv_hypot1(near_f / trK_f.sqrt())
             # Attenuate (x - x_bar) before solving only for overflow-risk rows.
             dx_att = (at64_f[:, None] * (x[far_ids].double() - x_bar[far_ids].double())).to(x.dtype)
             rhs_f = xp.bmm(Xw[far_ids], dx_att.unsqueeze(-1))
@@ -380,6 +431,7 @@ def _distortion_from_dist(d_in, y, state, input_scale, map_scale):
 
 
 @xp.no_grad()
+@xp.array_helper
 def place_queries_with_diagnostics(
     X_q: xp.Tensor | None,
     q_idx: xp.Tensor,

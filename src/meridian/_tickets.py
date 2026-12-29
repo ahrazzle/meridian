@@ -10,7 +10,6 @@ rows in halves; even a single job can use the scalar traversal.
 """
 from __future__ import annotations
 
-import math
 
 from . import _arrays as xp
 
@@ -67,6 +66,66 @@ __device__ __forceinline__ int rank_low(const int* sorted,int a,int b,int v){
 }
 
 constexpr int STRIPES=NSUB, KEEP=NCACHED;
+
+// A dense pass admits at most N (list, team) combinations. Ticket
+// numbers are already ordered within each list, so the two lower bounds
+// give exactly its run, including the empty ones. Prefixing the tile
+// counts preserves list order, then team order, then ticket order.
+extern "C" __global__ void intervals(const int* start,const int* tickets,
+        int2* ranges,int* count,int n,int teams,int groups){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=groups)return;
+    int list=i/teams, t=i%teams;
+    int lo=(int)(((long long)t*n+teams-1)/teams);
+    int hi=(int)(((long long)(t+1)*n+teams-1)/teams);
+    int a=rank_low(tickets,start[list],start[list+1],lo);
+    int b=rank_low(tickets,a,start[list+1],hi);
+    ranges[i]=make_int2(a,b);
+    count[i]=(b-a)/BLOCK+((b-a)%BLOCK!=0);
+}
+extern "C" __global__ void tiles(const int2* ranges,const int* count,
+        int2* jobs,int groups){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=groups)return;
+    int2 r=ranges[i];
+    for(int j=i?count[i-1]:0;j<count[i];++j,r.x+=BLOCK)jobs[j]=r;
+}
+// Four lanes own the 32 different witnesses of one query. Sort their
+// eight registers first, then use two bitonic joins. Never discard an
+// infinite witness: fewer than s finite ones means no pruning.
+__device__ __forceinline__ float witness(float (&a)[STRIPES],int sub,int s,int d){
+    static_assert(STRIPES==8,"four-lane witness tile");
+    #pragma unroll
+    for(int size=2;size<=4*STRIPES;size<<=1){
+        #pragma unroll
+        for(int bit=size/2;bit;bit>>=1){
+            #pragma unroll
+            for(int j=0;j<STRIPES;j++){
+                int place=sub*STRIPES+j;
+                if(bit<STRIPES){
+                    if(!(j&bit)){
+                        float u=a[j],v=a[j^bit];
+                        a[j]=(place&size)?fmaxf(u,v):fminf(u,v);
+                        a[j^bit]=(place&size)?fminf(u,v):fmaxf(u,v);
+                    }
+                }else{
+                    float u=a[j],v=__shfl_xor_sync(FULL,u,bit/STRIPES);
+                    a[j]=bool(place&bit)==bool(place&size)?fminf(u,v):fmaxf(u,v);
+                }
+            }
+        }
+    }
+    float r=0.f;
+    #pragma unroll
+    for(int j=0;j<STRIPES;++j)if(j==(s-1)%STRIPES)r=a[j];
+    // Account for serial positive FMAs, both subtractions, and
+    // underflow, then round once more toward positive infinity.
+    double eps=(double)(d+8)*0x1p-23;
+    double tiny=sqrt((double)(d+8)*0x1p-126);
+    float bound=(float)(((double)r+2.*tiny)/(1.-eps));
+    return nextafterf(bound,__int_as_float(0x7f800000));
+}
+
 template<bool REPORT> __device__ __forceinline__ void sweep(const int2* __restrict__ z,const float4* __restrict__ bound,
     const int* __restrict__ list,const int* __restrict__ start,const int* __restrict__ near,const int* __restrict__ member,
     const int* __restrict__ mt,const int2* __restrict__ jobs, float* __restrict__ rad, int* __restrict__ count,
@@ -147,10 +206,8 @@ template<bool REPORT> __device__ __forceinline__ void sweep(const int2* __restri
     #pragma unroll
     for(int m=0;m<2;m++){
         if(!REPORT){
-            if(q[m]>=0){
-                #pragma unroll
-                for(int h=0;h<STRIPES;h++)rad[(((long long)q[m]-begin)*4+sub)*STRIPES+h]=best[m][h];
-            }
+            float r=witness(best[m],sub,s,D);
+            if(q[m]>=0 && sub==(s-1)/STRIPES)rad[q[m]-begin]=r;
         }else{
             int n=nh[m];n+=__shfl_xor_sync(FULL,n,2);n+=__shfl_xor_sync(FULL,n,1);
             if(!sub&&q[m]>=0)count[q[m]-begin]=n;
@@ -276,26 +333,15 @@ def _run(source, name, tensors, scalars, threads):
 
 def _jobs(table, teams):
     """Subdivide each (list, team) run into 16-query matrix fragments."""
-    labels, _, _, member, ticket = table
-    key = labels[member].long()*teams + xp.div(ticket.long()*teams, len(labels), rounding_mode="floor")
-    size = xp.unique_consecutive(key, return_counts=True)[1]
-    del key
-    end = size.cumsum(0)
-    count = (size+_FRAGMENT-1) // _FRAGMENT
-    group = xp.repeat_interleave(count)
-    column = xp.arange(len(group), device=labels.device) - (count.cumsum(0)-count)[group]
-    return xp.stack(((end-size)[group]+column*_FRAGMENT, end[group]), 1).int().contiguous()
-
-
-def _radius(upper, s, d):
-    # Each finite entry witnesses a different candidate. Enlarge the bound
-    # for both sides of a comparison in the serial float sum of squares:
-    # subtraction, d positive FMAs and potential underflow in the sum.
-    r = upper.kthvalue(s, 1).values
-    eps = (d+8)*xp.finfo(xp.float32).eps
-    tiny = math.sqrt((d+8)*xp.finfo(xp.float32).tiny)
-    bound = ((r.double()+2*tiny)/(1.-eps)).float()
-    return xp.nextafter(bound, xp.full_like(bound, math.inf))
+    _, start, near, _, ticket = table
+    size = len(near) * teams
+    bounds = ticket.new_empty(size, 2)
+    count = ticket.new_empty(size)
+    _run(_SCAN, b"intervals", (start, ticket, bounds, count), (len(ticket), teams, size), size)
+    xp.cumsum(count, 0, dtype=xp.int32, out=count)
+    jobs = ticket.new_empty(int(count[-1]), 2)
+    _run(_SCAN, b"tiles", (bounds, count, jobs), (size,), size)
+    return jobs
 
 
 # In one 32-column strip, each of four lanes owns eight columns.
@@ -355,9 +401,17 @@ def mates(X, table, to, levels):
         zero = xp.zeros(pitch, device=dev)
         origin = xp.zeros(min(n, step), device=dev, dtype=xp.int32)
         for a in range(0, n, step):
-            x = X[member[a:a+step].long()]
-            x = xp.nn.functional.pad(x, (0, pitch-d)) if pitch>d else x
-            run(b"encode", (x, zero, None, origin, None, z, bound), (len(x), a, chunks), 4*len(x))
+            row = member[a:a+step]
+            if (pitch == d and xp.is_tensor(X) and X.is_contiguous()
+                    and X.data_ptr() % 16 == 0):
+                # The encoder already reads a permutation for query panels.
+                # Do not materialize a whole permuted feature matrix first.
+                x, key = X, row
+            else:
+                x, key = X[row.long()], None
+                if pitch > d:
+                    x = xp.nn.functional.pad(x, (0, pitch-d))
+            run(b"encode", (x, zero, key, origin, None, z, bound), (len(row), a, chunks), 4*len(row))
         return z, bound
 
     for sc in levels:
@@ -386,10 +440,8 @@ def mates(X, table, to, levels):
                 shared = (code, meta, *table, jobs[a:b])
                 args = (cap, lo, *sc, b-a, chunks)
                 if radius is None:
-                    upper = xp.empty((hi-lo, 4*_STRIPES), device=dev)
-                    run(b"wit", (*shared, upper, None, None, None), args, (b-a)*32)
-                    radius = _radius(upper, s, d)
-                    del upper
+                    radius = xp.empty(hi-lo, device=dev)
+                    run(b"wit", (*shared, radius, None, None, None), args, (b-a)*32)
                 run(b"hit", (*shared, radius, count, queue, pos), args, (b-a)*32)
             else:
                 run(b"sparse", (*table, inv, rank, active, count, queue, pos),

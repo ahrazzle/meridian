@@ -25,7 +25,7 @@ from . import _arrays as xp
 
 from ._moves import Moves
 from ._opt_cuda import _launch_ex, bary_moments_cuda, bary_reduce_cuda, bary_spread_cuda, patch_grad_2d_cuda
-from ._repulsion_cuda import CauchyRepulsion2D, PatchNormaliser
+from ._repulsion_cuda import CauchyRepulsion2D, PatchNormaliser, _SIZES, _transforms
 from ._scales import CoarseScales
 
 _W_GLOBAL = 4.8        # weight of the row-to-patch term
@@ -50,7 +50,7 @@ extern "C" __global__ void balance(const float2* __restrict__ Y, const float2* _
 }
 // A step along the sum of the forces, for every coordinate with its own gain (Jacobs), then growth of the map about its centre (x0, y0). A row whose links pull so
 // hard that the step would be unstable takes a shorter one: limit / (what its links weigh). far, order, slow: may be null.
-extern "C" __global__ void step(float* __restrict__ Y, float* __restrict__ vel, float* __restrict__ gains, const float* __restrict__ push, const float* __restrict__ near, const float* __restrict__ near_mass, const float* __restrict__ far, const float* __restrict__ far_mass,
+__device__ __forceinline__ void apply_step(float* __restrict__ Y, float* __restrict__ vel, float* __restrict__ gains, const float* __restrict__ push, const float* __restrict__ near, const float* __restrict__ near_mass, const float* __restrict__ far, const float* __restrict__ far_mass,
     const float* __restrict__ order, const float* __restrict__ slow, const int N, const float w_near, const float w_far, const float w_order, const float w_slow, const float limit, const float lr, const float mom, const float grown, const float x0, const float y0) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
@@ -61,6 +61,16 @@ extern "C" __global__ void step(float* __restrict__ Y, float* __restrict__ vel, 
         const float gain = g * v < 0.f ? gains[e] + 0.2f : fmaxf(gains[e] * 0.8f, 0.01f), u = mom * v - lr * gain * g;
         gains[e] = gain; vel[e] = grown * u; Y[e] = grown * (Y[e] + u - (d ? y0 : x0));
     }
+}
+extern "C" __global__ void step(float* __restrict__ Y, float* __restrict__ vel, float* __restrict__ gains, const float* __restrict__ push, const float* __restrict__ near, const float* __restrict__ near_mass, const float* __restrict__ far, const float* __restrict__ far_mass,
+    const float* __restrict__ order, const float* __restrict__ slow, const int N, const float w_near, const float w_far, const float w_order, const float w_slow, const float limit, const float lr, const float mom, const float grown, const float x0, const float y0) {
+    apply_step(Y, vel, gains, push, near, near_mass, far, far_mass, order, slow,
+               N, w_near, w_far, w_order, w_slow, limit, lr, mom, grown, x0, y0);
+}
+extern "C" __global__ void scheduled_step(float* __restrict__ Y, float* __restrict__ vel, float* __restrict__ gains, const float* __restrict__ push, const float* __restrict__ near, const float* __restrict__ near_mass, const float* __restrict__ far, const float* __restrict__ far_mass,
+    const float* __restrict__ order, const float* __restrict__ slow, const float* slots, const int N, const float limit, const float lr, const float mom) {
+    apply_step(Y, vel, gains, push, near, near_mass, far, far_mass, order, slow,
+               N, slots[0], slots[1], slots[2], slots[3], limit, lr, mom, slots[4], slots[5], slots[6]);
 }
 """
 
@@ -83,7 +93,7 @@ def _stress_update(z, WD, inverse, dest=None, *, cpu=False):
     B.fill_diagonal_(0.0)
     B.diagonal().sub_(B.sum(1))
     if cpu:
-        from ._cpu import mm_bt
+        from ._host.ops import mm_bt
         bz = mm_bt(B, z.T.contiguous())
         new = mm_bt(inverse, bz.T.contiguous())
     else:
@@ -107,7 +117,7 @@ def stress_layout(D, mass, Z, charts=(), n_iter: int = 200):
     like, (D, mass, Z) = Z, (t.double().to("cpu" if len(Z) <= 128 else Z.device) for t in (D, mass, Z))                  # small matrices take less time on the CPU
     is_cpu = (like.device.type == "cpu")
     if is_cpu:
-        from ._cpu import det_pinv_sym, det_sum
+        from ._host.ops import det_pinv_sym, det_sum
     D = D.clamp_min(1e-6 * float(D.median()) + 1e-30)
     m = (mass / mass.sum()).clamp_min(1e-6)
     W = m[:, None] * m[None] / D.square()
@@ -125,20 +135,31 @@ def stress_layout(D, mass, Z, charts=(), n_iter: int = 200):
         here, chart = (w * z[of]).sum(0), chart - (w * chart).sum(0)
         U, _, V = xp.linalg.svd((w * chart).T @ (z[of] - here))
         z[of] = here + chart @ (U @ V)
-    reusable = xp.native() and z.is_cuda
+    reusable = xp.native() and like.is_cuda and z.shape[1] == 2
     if reusable:
-        from ._native.commands import emit
+        from ._native.graph import Steps
+        from ._native.epochs import stress
+        z, WD, inverse = (x.to(like.device).contiguous() for x in (z, WD, inverse))
         other = xp.empty_like(z)
-    for i in range(n_iter):
+        updates = Steps()
+
+        def update():
+            stress(z, WD, inverse, other)
+
+    try:
+        for i in range(n_iter):
+            if reusable:
+                updates.run(i % 2, update)
+                new, other = other, z
+            else:
+                new = _stress_update(z, WD, inverse, cpu=is_cpu)
+            done = i % 10 == 9 and (float(det_sum((new - z).square()).sqrt() / det_sum(new.square()).sqrt().clamp_min(1e-300)) if is_cpu else float((new - z).norm() / new.norm().clamp_min(1e-300))) < 1e-3
+            z = new
+            if done:
+                break
+    finally:
         if reusable:
-            emit(_stress_update, (z, WD, inverse, other))
-            new, other = other, z
-        else:
-            new = _stress_update(z, WD, inverse, cpu=is_cpu)
-        done = i % 10 == 9 and (float(det_sum((new - z).square()).sqrt() / det_sum(new.square()).sqrt().clamp_min(1e-300)) if is_cpu else float((new - z).norm() / new.norm().clamp_min(1e-300))) < 1e-3
-        z = new
-        if done:
-            break
+            updates.clear()
     return z.to(like)
 
 
@@ -215,19 +236,24 @@ class GlobalOrder:
         self.z.copy_(c[:, :2])
         self.v.copy_((c[:, 2] - c[:, :2].square().sum(1)).clamp_min(0.0))
 
-    def __call__(self, Y, out, count: float):
+    def __call__(self, Y, out, count: float, *, slots=None):
         """Writes the force on every row into out."""
         own = self.own(count)
         self.locate_patches(Y)
-        self.targets(Y, self.z, self.v, out)
+        if slots is not None:
+            self.targets(Y, self.z, self.v, out, slots=slots)
+        else:
+            self.targets(Y, self.z, self.v, out)
         if self.projection is not None:
             self.projection.average(out, self.inv_mass, self.g_patch)
-            self.projection.spread(self.g_patch, out, own, 1.0 - own)
+            self.projection.spread(self.g_patch, out, own, 1.0 - own, slots)
             ok = True
         else:
             ok = bary_reduce_cuda(out, self.idx, self.B, self.inv_mass, self.g_patch) is not None
             ok = ok and bary_spread_cuda(self.g_patch, self.idx, self.B, out, alpha_self=own, alpha_spread=1.0 - own)
-        out.sub_(out.mean(0, keepdim=True)).mul_(self.w_row)
+        from . import _host
+        if out.is_cuda or not _host.run("scale_centered", (out,), (self.w_row,)):
+            out.sub_(out.mean(0, keepdim=True)).mul_(self.w_row)
         if self.terms is not None:
             ok = ok and patch_grad_2d_cuda(self.z, *self.terms, self.sums, self.g_patch)
             if self.projection is not None:
@@ -259,6 +285,16 @@ def _balance(y, rep, near, far, ordered, z, held, totals=None):
     return xp.cat([z, _typical(held)[None].double(), sums], out=totals)
 
 
+def _schedule(links, end, begin, n_unfold, n_settle, often, pause):
+    for epoch in range(n_unfold + n_settle):
+        path = end + (begin - end) * max(1.0 - (epoch + 1) / n_unfold, 0.0)
+        target = math.exp(path)
+        renew = epoch % pause == min(1, pause - 1) or epoch == 0
+        refresh = epoch % often == 0
+        move = epoch % (2 * pause) == pause and epoch < n_unfold + n_settle - 2 * pause
+        yield path, target, renew, refresh, move, links.matching(target)
+
+
 @xp.no_grad()
 def optimize_all_rows(Y, graph, links, *, widest, between, lm_idx, B_vals, lm_mass, targets, patch_terms, gamma, n_epochs, seed, grid_size=None, length=None):
     """Return the optimised (N, 2) map. Y: start map; graph: SharedNeighborGraph; links: FarLinks; widest: rows that the first kernel holds; between:
@@ -269,7 +305,15 @@ def optimize_all_rows(Y, graph, links, *, widest, between, lm_idx, B_vals, lm_ma
     if dev.type == "cuda":
         from ._patch_reduce import Projection
         projection = Projection(lm_idx, B_vals, len(lm_mass))
-    push = CauchyRepulsion2D(N, dev, grid_size, PatchNormaliser(lm_idx, B_vals, between, projection))
+    normaliser = PatchNormaliser(lm_idx, B_vals, between, projection)
+    direct = grid_size is None and dev.type == "cuda" and xp.native() and N * N <= _transforms(_SIZES["cuda"][0], "cuda")
+    if direct:
+        # Compare a complete N by N pass with the least possible work
+        # in five transforms. Never replace an explicitly requested grid.
+        from ._native.direct import Direct
+        push = Direct(N, dev, normaliser)
+    else:
+        push = CauchyRepulsion2D(N, dev, grid_size, normaliser)
     scales = CoarseScales(links, push, grid_size) if links.levels > 0 else None
     order = GlobalOrder(targets, lm_idx, B_vals, lm_mass, patch_terms, gamma, projection) if targets is not None and gamma > 0.0 else None
     moves = Moves(graph, links, order, seed=seed)
@@ -298,19 +342,22 @@ def optimize_all_rows(Y, graph, links, *, widest, between, lm_idx, B_vals, lm_ma
     memory = 1.0 / (1.0 - _MOMENTUM)
     pause, often = max(1, round(min(stage / _UPDATES, 2.0 * memory))), max(1, round(min(stage / (2 * _UPDATES), memory)))
 
-    for epoch in range(n_unfold + n_settle):
-        path = end + (begin - end) * max(1.0 - (epoch + 1) / n_unfold, 0.0)              # log of the rows that the kernel is to hold
-        target = math.exp(path)
-        renew = epoch % pause == min(1, pause - 1) or epoch == 0                         # right after the moves
+    schedule = _schedule(links, end, begin, n_unfold, n_settle, often, pause)
+    if xp.native() and dev.type == "cuda" and not hasattr(graph, "blocks") and not hasattr(links, "blocks"):
+        from ._native.epochs import solve
+        solve(Y, graph, links, push, scales, order, moves, vel, gains, near, near_mass,
+              far, far_mass, ordered, slow, list(schedule), stable, lr)
+        return Y - Y.mean(0, keepdim=True)
+
+    for path, target, renew, refresh, move, match in schedule:
         if scales is not None and renew:
             scales(Y, target, slow)
             slowed = 1.0
         rep, Z = push(Y, count=True, renew=renew)
         graph.attract(Y, near)
-        if order is not None and epoch % often == 0:
+        if order is not None and refresh:
             order(Y, ordered, target)
             aged = 1.0
-        match = links.matching(target)
         linked = sum(match) > 0.0
         if linked:
             links.attract(Y, match, far, far_mass)
@@ -339,6 +386,6 @@ def optimize_all_rows(Y, graph, links, *, widest, between, lm_idx, B_vals, lm_ma
         slowed, aged = slowed / grown, aged / grown
         if order is not None:
             targets.rescaled(grown)
-        if epoch % (2 * pause) == pause and epoch < n_unfold + n_settle - 2 * pause:                         # the last rows to move need some epochs to settle
+        if move:                         # the last rows to move need some epochs to settle
             moves(Y, vel, push, scales, count, rho, [mu / rho * w for w in match], w_order)
     return Y - Y.mean(0, keepdim=True)

@@ -459,16 +459,20 @@ def screen_fast(n: int, d: int, device: xp.device, *, streamed: bool = False) ->
 
     Above padded > 1024 bytes per row (128 * padded > 128 KiB), exact scalar dot-product
     verification spills L1 and loses to cuBLAS Tensor-Core GEMM (`probe_knn`) for in-core inputs.
-    The native driver has no such GEMM. Keep the certified screen and
-    the direct double ranking on it, as on streamed input, through the
-    full signed-accumulation domain.
+    With the native driver, complete joins can instead use certified
+    tiled products. Partial probes and streamed inputs retain the
+    bounded screen through the full signed-accumulation domain.
     """
     if not supported(n, d, device):
         return False
-    if streamed or xp.native():
+    if streamed:
         return True
     padded = (d + 63) // 64 * 64
-    return 128 * padded <= 1 << 17
+    if 128 * padded <= 1 << 17:
+        return True
+    if xp.native():
+        return True
+    return False
 
 
 _RANK = r"""
@@ -630,7 +634,7 @@ def _tasks(tab, ends, tile):
 
 
 class _Order:
-    """List plans in bounded host panels, built with a fixed summation order."""
+    """List plans in bounded panels, built with a fixed summation order."""
 
     def __init__(self, X, centers):
         self.X, self.centers = X, centers
@@ -655,7 +659,7 @@ class _Order:
 
     def _sort(self, tab):
         if tab.is_cuda:
-            return tab[self.order].cpu()
+            return tab[self.order]
         self.pool.join()
         return tab.index_select(0, self.order.cpu())
 
@@ -877,6 +881,22 @@ class _Join:
         return self.ids, d
 
 
+def complete(search, q, k):
+    """A full MMA fragment or more, every list, no excluded row."""
+    from ._native.queries import standard
+    from ._native.products import nearest
+    from .primitives import far_norm_threshold
+    x = search.X
+    if (0 < k <= min(len(x), MAX_SHELL) and q.dtype == x.dtype == xp.float32
+            and supported(*x.shape, x.device)):
+        try:
+            if standard(q, search.centers, far_norm_threshold(q.dtype)):
+                return nearest(x, q, k)[0]
+        except xp.cuda.OutOfMemoryError:
+            pass
+    return None
+
+
 def query_knn(search, q, tab, k):
     """Rebuild disposable reference codes only for dense query batches.
 
@@ -884,10 +904,12 @@ def query_knn(search, q, tab, k):
     original pages directly avoids the extra scan of the whole reference.
     """
     x = search.X
+    padded = (x.shape[1] + 63) // 64 * 64
     if (tab.numel() < 16*len(search.centers) or not 0 < k <= MAX_SHELL
             or x.stride(0) != 1 or x.dtype != xp.float32 or q.dtype != x.dtype
             or not supported(*x.shape, x.device)):
         return None
+
     try:
         join = _Join(search, k, self_join=False)
         return join.visit(0, tab, queries=q)
@@ -897,14 +919,93 @@ def query_knn(search, q, tab, k):
 
 
 @xp.no_grad()
+def _wide_exact_knn(X, k, *, seed):
+    """Certified double-precision within-list k-NN using cuBLAS interval screening for wide D."""
+    from ._graph_cuda import _nearest_center
+    from ._list_search import scan_lists
+
+    N, dev = len(X), X.device
+    C = _fit_centers(X, seed)
+    L = len(C)
+    lab = _nearest_center(X, C)
+    order = lab.argsort(stable=True)
+    X.copy_(X[order])
+    lab = lab[order]
+    found = ListSearch(X, lab, C, L)
+
+    # Precompute ordered list table in chunks (small for wide in-core inputs).
+    all_tabs = xp.empty((N, L), device=dev, dtype=xp.int16)
+    for a, d2 in _squared_distances(X, C):
+        b = a + len(d2)
+        all_tabs[a:b] = d2.scatter_(1, lab[a:b, None], -1.0).argsort(dim=1, stable=True).to(xp.int16)
+
+    rows_ar = xp.arange(N, device=dev, dtype=xp.int64)[:, None]
+    seen, goal, before = 0, _FIRST_LISTS, math.inf
+    ids_out = dist_out = None
+    while seen < L:
+        goal = min(goal, L)
+        tab = all_tabs[:, :goal].contiguous()
+        raw_ids = scan_lists(found.X, X, tab, found.ends, k + 1, _SEARCH, x2_cache=found._x2_cache)
+        short = (raw_ids < 0).any(1).nonzero().flatten()
+        if len(short):
+            ends_all = found.ends.new_tensor([0, N])
+            raw_ids[short] = scan_lists(
+                found.X, X[short], tab.new_zeros((len(short), 1)), ends_all, k + 1, _SEARCH, x2_cache=found._x2_cache
+            )
+        # Drop self row cleanly, keeping exact double-precision ascending distances & id tie-breaks.
+        not_self = raw_ids != rows_ar
+        # Move self entries to the end while preserving exact ascending order of remaining k neighbors.
+        pos = xp.arange(k + 1, device=dev, dtype=xp.int64)[None, :]
+        key = xp.where(not_self, pos, pos + (k + 1))
+        ord_ns = key.argsort(dim=1, stable=True)[:, :k]
+        ids_out = raw_ids.gather(1, ord_ns).sort(dim=1).values
+        dist_out = xp.empty((N, k), device=dev, dtype=xp.float32)
+        step_d = max(1, (1 << 23) // max(1, k * X.shape[1]))
+        total_d = 0.0
+        for a in range(0, N, step_d):
+            b = min(N, a + step_d)
+            d64 = (X[ids_out[a:b]] - X[a:b, None]).double().square_().sum(2).sqrt_()
+            ord_d = d64.argsort(dim=1, stable=True)
+            ids_out[a:b] = ids_out[a:b].gather(1, ord_d)
+            d64_s = d64.gather(1, ord_d)
+            total_d += float(d64_s.sum())
+            dist_out[a:b] = d64_s.float()
+        now = total_d / (float(N) * k)
+        seen = goal
+        if math.isfinite(now) and before - now <= now / k:
+            break
+        before, goal = now, 2 * goal - 1
+    found.probes = seen
+    return order, ids_out.int(), dist_out, lab, found
+
+
+@xp.no_grad()
 def fit_knn(X, k, *, seed, plan=None):
     """Like probe_knn, with integer bounds on devices with signed byte MMA."""
     if not 1 <= k <= min(MAX_SHELL, len(X) - 1):
         raise ValueError(f"Expected between 1 and {min(MAX_SHELL, len(X) - 1)} neighbours, got {k}")
-    if not screen_fast(*X.shape, X.device, streamed=isinstance(X, Rows)):
-        return probe_knn(X, k, seed=seed)
+    fast = screen_fast(*X.shape, X.device, streamed=isinstance(X, Rows))
+    if not fast:
+        if not (xp.native() and X.is_cuda and not isinstance(X, (Rows, AffineRows)) and X.dtype == xp.float32):
+            return probe_knn(X, k, seed=seed)
     if plan is None:
         plan = _Order(X, _fit_centers(X, seed))
+    # The first comparison is against infinity, so both initial
+    # prefixes are mandatory. If they exhaust the lists, the original
+    # ranking is exhaustive. Run it in contiguous product tiles with
+    # bounded witnesses and the same double-precision warp reduction.
+    if (xp.native() and len(plan.centers) <= 2*_FIRST_LISTS - 1
+            and not isinstance(X, (Rows, AffineRows)) and X.dtype == xp.float32):
+        from ._native.products import nearest
+        try:
+            ids, distances = nearest(X, X, k, 0)
+        except xp.cuda.OutOfMemoryError:
+            pass  # The reference screen does not allocate a product tile.
+        else:
+            search = ListSearch(X, plan.labels, plan.centers, len(plan.centers))
+            return plan.order, ids.int(), distances, plan.labels, search
+    if not fast:
+        return _wide_exact_knn(X, k, seed=seed)
     search = _Join(plan, k)
     # The first check compares with infinity, so a second prefix is
     # mandatory. Record the first sum at the same boundary even when
@@ -934,7 +1035,10 @@ def fit_graph(X, shell, local, seed):
         raise ValueError("Invalid CUDA neighbour count")
     plan = _Order(X, _fit_centers(X, seed)) if screen_fast(*X.shape, X.device, streamed=isinstance(X, Rows)) else None
     if plan is None:
-        order, ids, dist, labels, found = probe_knn(X, shell, seed=seed)
+        if xp.native() and X.is_cuda and not isinstance(X, Rows) and X.dtype == xp.float32:
+            order, ids, dist, labels, found = _wide_exact_knn(X, shell, seed=seed)
+        else:
+            order, ids, dist, labels, found = probe_knn(X, shell, seed=seed)
     else:
         labels = plan.labels
     if isinstance(X, Rows):
@@ -942,8 +1046,6 @@ def fit_graph(X, shell, local, seed):
         depth, count = level_sizes(len(X), local)
         X.prepare(depth*count)
     links = FarLinks(X, labels, local, seed=seed, defer_reverse=True)
-    if links.levels:
-        links.to = X.pool.save(links.to) if isinstance(X, Rows) else links.to.cpu()
     if plan is not None:
         order, ids, dist, labels, found = fit_knn(X, shell, seed=seed, plan=plan)
     if isinstance(X, Rows):

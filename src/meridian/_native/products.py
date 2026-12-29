@@ -8,34 +8,39 @@ from .driver import DeviceFull, P
 
 
 _MATH = r"""
-// One 64-by-64 output rectangle. Transpose the load, not the input.
+// Full tiles trade parallelism for reuse. A thin product tile instead
+// assigns an output to each thread. Transpose loads, not input arrays.
 // Padding is arithmetic zero. Every output is one ordered dot product.
-template <class T,bool direct=false,class Output=T,bool norms_first=false,bool root=false>
-__device__ __forceinline__ void product(const T* A, const T* B, const T* bias, Output* C,
+template <class T,bool direct=false,class Output=T,bool norms_first=false,bool root=false,int R=64,int COLUMNS=64,class Input=T>
+__device__ __forceinline__ void product(const Input* A, const T* B, const T* bias, Output* C,
         int m, int n, int k, long long ai, long long aj, long long bi, long long bj,
         long long ia, long long ib, T alpha, const T* row=nullptr) {
-    __shared__ T sa[16][65], sb[16][65];
-    int t=threadIdx.x, x=(t%16), y=t/16;
-    int r0=blockIdx.y*64, c0=blockIdx.x*64;
+    constexpr int V=COLUMNS<16?COLUMNS:16, U=16, threads=U*V;
+    __shared__ T sa[16][R+1], sb[16][COLUMNS+1];
+    int t=threadIdx.x, x=t%V, y=t/V;
+    int r0=blockIdx.y*R, c0=blockIdx.x*COLUMNS;
     A+=blockIdx.z*ia; B+=blockIdx.z*ib; C+=(long long)blockIdx.z*m*n;
-    T sum[4][4]={};
+    T sum[R/U][COLUMNS/V]={};
     for(int b0=0;b0<k;b0+=16) {
         #pragma unroll
-        for(int q=t;q<16*64;q+=256) {
-            int r=aj==1?q/16:q%64, v=aj==1?q%16:q/64;
-            int c=bi==1?q/16:q%64, u=bi==1?q%16:q/64;
+        for(int q=t;q<16*R;q+=threads) {
+            int r=aj==1?q/16:q%R, v=aj==1?q%16:q/R;
             sa[v][r]=(r0+r<m && b0+v<k) ? A[(r0+r)*ai+(b0+v)*aj] : 0;
+        }
+        #pragma unroll
+        for(int q=t;q<16*COLUMNS;q+=threads) {
+            int c=bi==1?q/16:q%COLUMNS, u=bi==1?q%16:q/COLUMNS;
             sb[u][c]=(c0+c<n && b0+u<k) ? B[(b0+u)*bi+(c0+c)*bj] : 0;
         }
         __syncthreads();
         #pragma unroll
         for(int p=0;p<16;p++) {
             #pragma unroll
-            for(int i=0;i<4;i++) {
-                T a=sa[p][y+16*i];
+            for(int i=0;i<R/U;i++) {
+                T a=sa[p][y+U*i];
                 #pragma unroll
-                for(int j=0;j<4;j++) {
-                    T b=sb[p][x+16*j];
+                for(int j=0;j<COLUMNS/V;j++) {
+                    T b=sb[p][x+V*j];
                     if(direct){T u=a-b;sum[i][j]+=u*u;}
                     else sum[i][j]+=a*b;
                 }
@@ -44,11 +49,11 @@ __device__ __forceinline__ void product(const T* A, const T* B, const T* bias, O
         __syncthreads();
     }
     #pragma unroll
-    for(int i=0;i<4;i++) {
-        int r=r0+y+16*i;
+    for(int i=0;i<R/U;i++) {
+        int r=r0+y+U*i;
         #pragma unroll
-        for(int j=0;j<4;j++) {
-            int c=c0+x+16*j;
+        for(int j=0;j<COLUMNS/V;j++) {
+            int c=c0+x+V*j;
             if (r<m && c<n) {
                 // The three consumers add these terms in different orders.
                 T z;
@@ -64,14 +69,18 @@ __device__ __forceinline__ void product(const T* A, const T* B, const T* bias, O
         }
     }
 }
-#define ENTRY(N,T) extern "C" __global__ void N(const T* a,const T* b,const T* x,T* c,int m,int n,int k,long long ai,long long aj,long long bi,long long bj,long long ia,long long ib,T alpha) {product<T>(a,b,x,c,m,n,k,ai,aj,bi,bj,ia,ib,alpha);}
-ENTRY(smt,float)
-ENTRY(dmt,double)
-extern "C" __global__ void center_distance(const double* x, const double* centers,
-        const double* x2, const double* c2, float* out, int m, int n, int d) {
-    product<double,false,float>(x,centers,c2,out,m,n,d,d,1,1,d,0,0,-2.,x2);
-}
-
+#define ENTRY(N,T,R,W) extern "C" __global__ void N(const T* a,const T* b,const T* x,T* c,int m,int n,int k,long long ai,long long aj,long long bi,long long bj,long long ia,long long ib,T alpha) {product<T,false,T,false,false,R,W>(a,b,x,c,m,n,k,ai,aj,bi,bj,ia,ib,alpha);}
+ENTRY(smt,float,64,64)
+ENTRY(dmt,double,64,64)
+ENTRY(dmt_thin,double,16,4)
+// Float and double rows both feed double-precision shared memory.
+#define CENTERS(N,T,R,W) extern "C" __global__ void N(const T* x,const double* centers, \
+        const double* x2,const double* c2,float* out,int m,int n,int d){ \
+    product<double,false,float,false,false,R,W>(x,centers,c2,out,m,n,d,d,1,1,d,0,0,-2.,x2);}
+CENTERS(center_distance,double,64,64)
+CENTERS(center_distance_thin,double,16,4)
+CENTERS(center_f32,float,64,64)
+CENTERS(center_f32_thin,float,16,4)
 extern "C" __global__ void sample_distance(const float* x, const float* centers,
         const float* x2, const float* c2, float* out, int m, int n, int d) {
     product<float,false,float,true>(x,centers,c2,out,m,n,d,d,1,1,d,0,0,-2.f,x2);
@@ -451,8 +460,12 @@ def nearest(X, Q, k, first=-1):
     ids = Q.new_empty((len(Q), k), dtype=np.int64)
     dist = Q.new_empty((len(Q), k))
     coded = Q.is_contiguous() and _bands(len(Q), n, d)
-    width = max(1, min(4096, (1 << 26) // (n * (2 if coded else 1))))
-    width = min(width, len(Q))
+    # Each exact comparison owns a 256-thread block. One wave of
+    # resident blocks keeps every SM occupied, without storing many
+    # waves of a distance rectangle that will be read only once.
+    blocks = X.gpu.sm * (X.gpu.threads // 256)
+    wave = ((blocks + 63)//64)*64  # complete query fragments
+    width = min(len(Q), wave, max(1, (1 << 26) // (n * (2 if coded else 1))))
     if not width:
         return ids, dist
     rough = Q.new_empty((width, n, 2 if coded else 1))
@@ -484,23 +497,38 @@ def nearest(X, Q, k, first=-1):
     return ids, dist
 
 
+def _tile(dev, name, m, n, batches=1):
+    # When a full-tile FP64 grid cannot fill one wave of blocks,
+    # use smaller rectangles. Nothing splits a dot or a reduction.
+    blocks = ((m + 63) // 64) * ((n + 63) // 64) * batches
+    if blocks * 256 < dev.sm * dev.threads:
+        return name + "_thin", 16, 4, 64
+    return name, 64, 64, 256
+
+
 def center_distances(x, centers, x2, c2, *, kind="center"):
     """Expansion in the caller's original precision and addition order."""
     kernel = {"center": "center_distance", "sample": "sample_distance", "target": "target_distance"}[kind]
     dtype = np.float64 if kind == "center" else np.float32
+    if kind == "center" and x.dtype == np.float32:
+        kernel = "center_f32"
+    elif x.dtype != dtype:
+        raise ValueError("Invalid center distance precision")
     m, n, d = len(x), len(centers), x.shape[1]
     if (x.shape != (m,d) or centers.shape != (n,d) or x2.shape != (m,) or c2.shape != (n,)
-            or any(a.dtype != dtype or a.gpu is not x.gpu for a in (x, centers, x2, c2))):
+            or any(a.dtype != dtype or a.gpu is not x.gpu for a in (centers, x2, c2))):
         raise ValueError("Invalid center distance layout")
     out = x.new_empty((m, n), dtype=np.float32)
     x, centers = x.contiguous(), centers.contiguous()
     x2, c2 = x2.contiguous(), c2.contiguous()
     # The y grid has 65535 blocks. Never split a dot or a norm reduction.
-    step = 64 * 65535
+    kernel, rows, cols, threads = (_tile(x.gpu, kernel, m, n) if kind == "center"
+                                  else (kernel, 64, 64, 256))
+    step = rows * 65535
     for first in range(0, m, step):
         height = min(step, m - first)
         args = x[first:], centers, x2[first:], c2, out[first:], height, n, d
-        x.gpu.launch(_MATH, kernel, args, ((n+63)//64, (height+63)//64))
+        x.gpu.launch(_MATH, kernel, args, ((n+cols-1)//cols, (height+rows-1)//rows), threads)
     return out
 
 
@@ -527,18 +555,41 @@ def dot(dev, a, b, shape, strides, dtype, bias=None, alpha=1.0, distances=False,
             key, args = "short_" + key, (*args, width)
         dev.launch(_MATH, key, args, min(groups, (1 << 31) - 1))
         return out
+    # Optional lazy cuBLAS GEMM for wide/large contiguous or transposed products
+    # (never opens libcublas on ordinary small-D workloads; falls back cleanly if absent).
+    if single and batches == 1 and bias is None and k > 1024 and m >= 256 and n >= 256 and m * n * k >= (1 << 27):
+        ai_i, aj_i, bi_i, bj_i = map(int, strides[:4])
+        a_ok = (aj_i == 1 and (m == 1 or ai_i >= k)) or (ai_i == 1 and (k == 1 or aj_i >= m))
+        b_ok = (bj_i == 1 and (k == 1 or bi_i >= n)) or (bi_i == 1 and (n == 1 or bj_i >= k))
+        if a_ok and b_ok and dev.planner is None:
+            cb = dev.cublas()
+            if cb is not None:
+                _, handle, sgemm, dgemm, _ = cb
+                op_a = 0 if aj_i == 1 else 1
+                lda = max(ai_i if aj_i == 1 else aj_i, k if aj_i == 1 else m, 1)
+                op_b = 0 if bj_i == 1 else 1
+                ldb = max(bi_i if bj_i == 1 else bj_i, n if bj_i == 1 else k, 1)
+                c_type = ct.c_float if single else ct.c_double
+                c_alpha, c_beta = c_type(alpha), c_type(0.0)
+                gemm = sgemm if single else dgemm
+                st = gemm(handle, op_b, op_a, n, m, k, ct.byref(c_alpha),
+                          b.data_ptr(), ldb, a.data_ptr(), lda, ct.byref(c_beta), out.data_ptr(), max(n, 1))
+                if st == 0:
+                    return out
     scale = ct.c_float(alpha) if single else ct.c_double(alpha)
     # The y- and z-grid dimensions are each at most 65535. Offset whole
     # batches and groups of rows; never split an individual dot product.
     byte = 4 if single else 8
+    key, rows, cols, threads = (key, 64, 64, 256) if single else _tile(dev, key, m, n, batches)
     for h in range(0, batches, 65535):
-        for r in range(0, m, 64 * 65535):
-            front = min(64 * 65535, m - r)
+        for r in range(0, m, rows * 65535):
+            front = min(rows * 65535, m - r)
             at = P(a.data_ptr() + byte * (h * ia.value + r * ai.value))
             bt = P(b.data_ptr() + byte * h * ib.value)
             dest = P(out.data_ptr() + byte * n * (h * m + r))
             if front < m and batches > 1:
                 raise ValueError("Excessive batched matrix height")
             args = at, bt, bias, dest, front, n, k, ai, aj, bi, bj, ia, ib, scale
-            dev.launch(_MATH, key, args, ((n + 63) // 64, (front + 63) // 64, min(batches - h, 65535)))
+            grid = ((n + cols - 1) // cols, (front + rows - 1) // rows, min(batches - h, 65535))
+            dev.launch(_MATH, key, args, grid, threads)
     return out

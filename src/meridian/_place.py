@@ -25,6 +25,9 @@ from ._map_tree import MapTree, source
 from ._opt_cuda import _get_driver, _launch_ex
 
 _ROWS = 32             # of a chart, at most
+_WORK_BYTES = 1 << 28  # the existing product panel is at most a quarter GiB
+
+
 _GAP = r"""
 __device__ __forceinline__ float gap2(const float* a, const float* b, const int dim) { float s = 0.f; for (int c = 0; c < dim; ++c) { const float e = a[c] - b[c]; s += e * e; } return s; }
 """
@@ -33,13 +36,21 @@ _CLIMB = _GAP + r"""
 // d: the distances to the k neighbours idx, inf where there is none; a copy must be at the distance 0. Rows from N on are new ones.
 extern "C" __global__ void climb(const float* __restrict__ Y, const float* __restrict__ radius2, const float* __restrict__ spacing,
     const float* __restrict__ listed, const long long* __restrict__ idx, const float* __restrict__ d, float* __restrict__ out, float* __restrict__ origin, float* __restrict__ copy, float* __restrict__ near,
+    unsigned char* __restrict__ workspace,
     const int M, const int N, const int k, const int dim, const int steps, const int plain, const float width) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= M) return;
     const double half = 0.5 * sqrt((double)width);
-    const float* P[K];
-    float w[K], r2[K], apart[K];
-    double value[K], y[DIM], z[DIM];
+    // Per neighbour: one pointer, one double, and three floats. Round
+    // each record of k neighbours up to the next double for alignment.
+    const long long words = (7LL * k + 1) / 2 + 2LL * dim;
+    const float** P = reinterpret_cast<const float**>(workspace + i * words * 8);
+    double* value = reinterpret_cast<double*>(P + k);
+    double* y = value + k;
+    double* z = y + dim;
+    float* w = reinterpret_cast<float*>(z + dim);
+    float* r2 = w + k;
+    float* apart = r2 + k;
     int n = 0, first = 0;                                           // neighbours at a finite distance; if there is none, all count alike
     for (int a = 0; a < k; ++a) n += isfinite(d[(long long)i * k + a]);
     const bool blind = n == 0;
@@ -110,89 +121,166 @@ extern "C" __global__ void climb(const float* __restrict__ Y, const float* __res
 }
 """
 
-_CHART = _GAP + r"""
-// Cholesky factor of the packed matrix A + ridge, in its place. No pivot is smaller than the ridge, but for rounding.
-__device__ __forceinline__ void factor(float* A, const float ridge, const int k) {
-    for (int a = 0; a < k; ++a) for (int e = 0; e <= a; ++e) {
-        float t = A[a * (a + 1) / 2 + e] + (a == e ? ridge : 0.f);
-        for (int q = 0; q < e; ++q) t -= A[a * (a + 1) / 2 + q] * A[e * (e + 1) / 2 + q];
-        A[a * (a + 1) / 2 + e] = a == e ? sqrtf(fmaxf(t, ridge)) : t / A[e * (e + 1) / 2 + e];
+_CHART = r"""
+// A chart has at most one row per lane. Only one factor is needed at
+// once, so reuse one shared matrix per warp for both regressions. The
+// padded stride makes row and column accesses free of bank conflicts.
+// In particular no thread owns a pair of triangular arrays: even one
+// such launch could reserve that local memory for the entire device.
+using Square = float (*)[K+1];
+constexpr unsigned full = 0xffffffffu;
+__device__ __forceinline__ float pick(float x, int a) {
+    return __shfl_sync(full, x, a);
+}
+__device__ __forceinline__ void factor(Square L, float ridge, int k, int a) {
+    for (int e=0; e<k; ++e) {
+        float t=0.f;
+        if (e<=a && a<k) {
+            t=L[a][e] + (a==e ? ridge : 0.f);
+            for (int j=0; j<e; ++j) t-=L[a][j]*L[e][j];
+            if (a==e) t=sqrtf(fmaxf(t,ridge));
+        }
+        float pivot=pick(t,e);
+        if (a>=e && a<k) L[a][e]=a==e ? t : t/pivot;
+        __syncwarp();
     }
 }
-__device__ __forceinline__ void solve(const float* A, float* s, const int k) {
-    for (int a = 0; a < k; ++a) { float t = s[a]; for (int q = 0; q < a; ++q) t -= A[a * (a + 1) / 2 + q] * s[q]; s[a] = t / A[a * (a + 1) / 2 + a]; }
-    for (int a = k - 1; a >= 0; --a) { float t = s[a]; for (int q = a + 1; q < k; ++q) t -= A[q * (q + 1) / 2 + a] * s[q]; s[a] = t / A[a * (a + 1) / 2 + a]; }
+// Emit s[e] as soon as its previous entries have been subtracted.
+// Each lane updates its own residual in the original serial order.
+__device__ __forceinline__ float solve(Square L, float s, int k, int a) {
+    for (int e=0; e<k; ++e) {
+        if (a==e) s/=L[a][a];
+        float pivot=pick(s,e);
+        if (a>e && a<k) s-=L[a][e]*pivot;
+    }
+    // The transpose solve depends on the last solution first but its
+    // dot products run in *ascending* index order. A reverse elimination
+    // would reverse the sum. Use the padding column for this recurrence.
+    L[a][K]=s;
+    __syncwarp();
+    if (!a) for (int e=k-1; e>=0; --e) {
+        float z=L[e][K];
+        for (int j=e+1; j<k; ++j) z-=L[j][e]*L[j][K];
+        L[e][K]=z/L[e][e];
+    }
+    __syncwarp();
+    return L[a][K];
 }
-// The deviations v of the k places along axis c from their mean, times h, and the solution s of (G + ridge) s = v from the Cholesky factor of the matrix. Returns the mean.
-__device__ __forceinline__ float along(const float* __restrict__ Y, const long long* __restrict__ id, const float* __restrict__ h, const float* __restrict__ G, float* v, float* s, const int k, const int dim, const int c, const bool flat) {
+// Mean and the a-th deviation along axis c. Do not regroup even this
+// short sum: the regression on the map can be close to singular.
+__device__ __forceinline__ float along(const float* Y, const long long* id,
+        float h, float& v, int k, int dim, int a, int c) {
     float mean = 0.f;
-    for (int a = 0; a < k; ++a) mean += h[a] * h[a] * Y[id[a] * dim + c];
-    for (int a = 0; a < k; ++a) { v[a] = h[a] * (Y[id[a] * dim + c] - mean); s[a] = flat ? 0.f : v[a]; }
-    if (!flat) solve(G, s, k);
+    for (int j=0; j<k; ++j) {
+        float p=pick(h,j);
+        mean+=p*p*Y[id[j]*dim+c];
+    }
+    v=a<k ? h*(Y[id[a]*dim+c]-mean) : 0.f;
     return mean;
 }
-// ids: the k rows nearest on the map to the place in out; weight: how much each of them counts, 1 in all; products: of their features, less the weighted mean and times the
-// root of the weight, with each other and, last, with those of the new row less the mean. Features are in units of reach.
-extern "C" __global__ void chart(const float* __restrict__ products, const float* __restrict__ weight, const float* __restrict__ reach, const float* __restrict__ near, const float* __restrict__ Y,
-    const long long* __restrict__ ids, const float* __restrict__ origin, const float* __restrict__ copy, float* __restrict__ out, float* __restrict__ gram, const int M, const int k, const int dim) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= M) return;
-    const long long* id = ids + (long long)i * k;
-    const float* S = products + (long long)i * k * (k + 1);
-    float* y = out + (long long)i * dim;
-    float G[K * (K + 1) / 2], H[K * (K + 1) / 2], h[K], v[K], s[K], w[K], v2[K], s2[K], trace = 0.f, squares = 0.f, spread = 0.f;
-    for (int a = 0; a < k; ++a) {
-        const float t = weight[(long long)i * k + a];
-        squares += t * t; h[a] = sqrtf(t); w[a] = 0.f; trace += S[a * (k + 1) + a];
-        for (int e = 0; e <= a; ++e) { G[a * (a + 1) / 2 + e] = S[a * (k + 1) + e]; H[a * (a + 1) / 2 + e] = 0.f; }
+// The last column of S holds the products with the new query itself.
+extern "C" __global__ void chart(const float* __restrict__ products, const float* __restrict__ weight,
+        const float* __restrict__ reach, const float* __restrict__ scale_x, const float* __restrict__ near, const float* __restrict__ Y,
+        const long long* __restrict__ ids, const float* __restrict__ origin, const float* __restrict__ copy,
+        float* __restrict__ out, float* __restrict__ gram, int M, int k, int dim) {
+    __shared__ float work[4][K][K+1];
+    int warp=threadIdx.x/32, i=blockIdx.x*4+warp, a=threadIdx.x%32;
+    if (i>=M) return;
+    Square L=work[warp];
+    auto id=ids+(long long)i*k;
+    auto S=products+(long long)i*k*(k+1);
+    auto y=out+(long long)i*dim;
+    origin+=(long long)i*dim;
+    float t=a<k ? weight[(long long)i*k+a] : 0.f;
+    float h=sqrtf(t), trace=0.f, squares=0.f;
+    for (int j=0; j<k; ++j) {
+        float p=pick(t,j);
+        squares+=p*p;
+        trace+=S[j*(k+1)+j];
     }
-    const float ridge = trace * squares, own = 1.f - copy[i], away = near[i] / reach[i];       // the mean variance of the directions that the rows span: 1 / squares is their effective number
-    const bool flat = !(ridge > 1.17549435e-38f) || !isfinite(ridge);
-    const float share = flat ? 0.f : 1.f / (1.f + away * away * squares / trace);
-    if (!flat) factor(G, ridge, k);
-    for (int c = 0; c < dim; ++c) {                                 // the smallest weights w with which the deviations of the rows add up to that of y
-        const float off = y[c] - along(Y, id, h, G, v, s, k, dim, c, true);
-        for (int a = 0; a < k; ++a) { w[a] += off * v[a]; for (int e = 0; e <= a; ++e) H[a * (a + 1) / 2 + e] += v[a] * v[e]; }
-    }
-    for (int a = 0; a < k; ++a) spread += H[a * (a + 1) / 2 + a];
-    if (1e-4f * spread > 1.17549435e-38f) { factor(H, 1e-4f * spread, k); solve(H, w, k); }
-    else for (int a = 0; a < k; ++a) w[a] = 0.f;
-    if (flat) {
-        for (int c = 0; c < dim; ++c) {
-            y[c] = copy[i] * origin[(long long)i * dim + c] + own * y[c];
-            for (int e = 0; e < dim && gram; ++e) gram[((long long)i * dim + c) * dim + e] = 0.f;
+    float ridge=trace*squares, own=1.f-copy[i], away=near[i]/reach[i];
+    if (!(ridge>1.17549435e-38f) || !isfinite(ridge)) {
+        if (!a) for (int c=0; c<dim; ++c) {
+            y[c]=copy[i]*origin[c]+own*y[c];
+            for (int e=0; e<dim && gram; ++e) gram[((long long)i*dim+c)*dim+e]=0.f;
         }
         return;
     }
-    for (int c = 0; c < dim; ++c) {
-        const float mean = along(Y, id, h, G, v, s, k, dim, c, false);
-        float step = 0.f;                                           // what the features say, and what the chart itself says about y
-        for (int a = 0; a < k; ++a) step += s[a] * (S[a * (k + 1) + k] + ridge * w[a]);
-        for (int e = 0; e < dim && gram; ++e) {                     // s' G s2 = s' (v2 - ridge s2)
-            along(Y, id, h, G, v2, s2, k, dim, e, false);
-            float t = 0.f;
-            for (int a = 0; a < k; ++a) t += s[a] * (v2[a] - ridge * s2[a]);
-            const float f = own * share / reach[i];
-            gram[((long long)i * dim + c) * dim + e] = f * f * t;
+    float ratio=scale_x[i]/reach[i];
+    float share_step=1.f/hypotf(ratio,away*sqrtf(squares/trace));
+    float share=ratio*share_step;
+    for (int j=0; j<=a; ++j) L[a][j]=0.f;
+    float w=0.f;
+    for (int c=0; c<dim; ++c) {
+        float v;
+        float off=y[c]-along(Y,id,h,v,k,dim,a,c);
+        w+=off*v;
+        for (int j=0; j<k; ++j) {
+            float u=pick(v,j);
+            if (j<=a) L[a][j]+=v*u;
         }
-        y[c] = copy[i] * origin[(long long)i * dim + c] + own * (y[c] + share * (mean - y[c] + step));
+    }
+    __syncwarp();
+    float spread=0.f;
+    for (int j=0; j<k; ++j) spread+=L[j][j];
+    __syncwarp();
+    if (1.e-4f*spread>1.17549435e-38f) {
+        factor(L,1.e-4f*spread,k,a);
+        w=solve(L,w,k,a);
+    } else w=0.f;
+    __syncwarp();
+    if (a<k) for (int j=0; j<=a; ++j) L[a][j]=S[a*(k+1)+j];
+    __syncwarp();
+    factor(L,ridge,k,a);
+    float rhs_q=a<k ? S[a*(k+1)+k] : 0.f;
+    float rhs_r=a<k ? ridge*w : 0.f;
+    for (int c=0; c<dim; ++c) {
+        float v;
+        float mean=along(Y,id,h,v,k,dim,a,c);
+        float s=solve(L,v,k,a), step_q=0.f, step_r=0.f;
+        for (int j=0; j<k; ++j) { float sj=pick(s,j); step_q+=sj*pick(rhs_q,j); step_r+=sj*pick(rhs_r,j); }
+        for (int e=0; e<dim && gram; ++e) {
+            float v2;
+            along(Y,id,h,v2,k,dim,a,e);
+            float s2=solve(L,v2,k,a), delta=v2-ridge*s2;
+            float g=0.f;
+            for (int j=0; j<k; ++j) g+=pick(s,j)*pick(delta,j);
+            float f=own*share_step/reach[i];
+            if (!a) gram[((long long)i*dim+c)*dim+e]=f*f*g;
+        }
+        if (!a) y[c]=copy[i]*origin[c]+own*(y[c]+share_step*step_q+share*(mean-y[c]+step_r));
     }
 }
 """
 
 
 def _source(name: bytes, k: int, dim: int) -> str:
-    return f"#define K {capacity(k)}\n#define DIM {dim}\n" + {b"climb": _CLIMB, b"chart": _CHART}[name]
+    if name == b"chart":
+        return f"#define K {capacity(k)}\n" + _CHART  # dim is a kernel argument
+    return _CLIMB
 
 
 def kernel_sources(N: int, k: int, dim: int = 2) -> list[str]:
     """Source of the CUDA kernels that place rows on a finished map of N rows."""
     rows = max(1, min(2 * k, _ROWS, N))
-    return [_source(b"chart", rows, dim), _source(b"climb", k, dim), source(dim), _DISTANCES, products_source(rows)]
+    tree = [source(dim)] if dim in (2, 3) else []
+    return [_source(b"chart", rows, dim), _source(b"climb", k, dim), *tree, _DISTANCES, products_source(rows)]
 
 
 def _run(name: bytes, k: int, dim: int, tensors: tuple, scalars: tuple) -> None:
-    if _launch_ex(_source(name, k, dim), name, tensors, scalars, (scalars[0] + 127) // 128, 128):
+    code = _source(name, k, dim)
+    if name == b"climb" and tensors[0].is_cuda and _get_driver() is not None:
+        stride = 8 * ((7 * k + 1) // 2 + 2 * dim)
+        step = max(1, _WORK_BYTES // stride)
+        work = xp.empty((min(scalars[0], step), stride), device=tensors[0].device, dtype=xp.uint8)
+        for a in range(0, scalars[0], step):
+            m = min(step, scalars[0] - a)
+            rows = tuple(t[a:a + m] for t in tensors[4:])
+            if not _launch_ex(code, name, (*tensors[:4], *rows, work), (m, *scalars[1:]), (m + 127) // 128, 128):
+                break
+        else:
+            return
+    elif _launch_ex(code, name, tensors, scalars, (scalars[0] + 3) // 4, 128):
         return
     from ._kernels_cpu import run                                                        # a GPU without its bindings
     host = [None if t is None else t.cpu().contiguous() for t in tensors]
@@ -247,22 +335,39 @@ class FinishedMap:
             other[:, -1] &= ~other.all(1)
             ids = ids[other].view(M, rows)
         slope = Y.new_empty((M, dim, dim)) if gram else None
-        step = (1 << 26) // (rows * (rows + 1))                                          # products take a quarter of a gigabyte
+        step = max(1, _WORK_BYTES // (4 * rows * (rows + 1)))                       # one complete set of products per query
         for a in range(0, M, step):
             s = slice(a, a + step)
             ids_s = ids[s].contiguous()
             if batch:
                 neigh_max = xp.where(ids_s < len(X), self.largest, batch_max[(ids_s - len(X)).clamp_min(0)]).amax(1)
+                scale_x_s = neigh_max.clamp_(1e-30)
                 reach_s = (batch_max[s] + neigh_max).clamp_(1e-30)
             else:
                 reach_s = reach[s]
+                scale_x_s = xp.full((len(ids_s),), max(self.largest, 1e-30), device=Y.device, dtype=Y.dtype)
             weight = self._weights(out[s], ids_s)
-            _run(b"chart", rows, dim, (products(x, X, ids_s, weight, reach_s, a), weight, reach_s, near[s], Y, ids_s, origin[s], copy[s], out[s], None if slope is None else slope[s]), (len(weight), rows, dim))
+            args = weight, reach_s, scale_x_s, near[s], Y, ids_s, origin[s], copy[s], out[s], None if slope is None else slope[s]
+            shape = len(weight), rows, dim
+            if not Y.is_cuda:
+                from . import _host
+                if _host.run("place_chart", (x, *args, X), (*shape, a)):
+                    continue
+            _run(b"chart", rows, dim, (products(x, X, ids_s, weight, reach_s, a, scale_x=scale_x_s), *args), shape)
         return out, slope
 
     def _weights(self, place: xp.Tensor, ids: xp.Tensor) -> xp.Tensor:
         """How much every one of these rows, nearest first, counts in the chart at `place`, 1 in all; all alike if they are at the same distance."""
+        if not place.is_cuda:
+            from ._host.locate import chart_weights
+            result = chart_weights(self.Y, place, ids)
+            if result is not None:
+                return result
         rows = ids.shape[1]
+        if (place.is_cuda and xp.native() and place.shape[1] == 2
+                and rows <= 32 and place.dtype == self.Y.dtype == xp.float32):
+            from ._native.queries import weights
+            return weights(self.Y, place, ids.long())
         gap = (place[:, None] - self.Y[ids]).square().sum(2)
         far = gap[:, -1]
         for at in ((rows - 1) >> 1, (rows - 1) >> 2):

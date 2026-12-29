@@ -2,8 +2,8 @@
 
 A half stores a raw input coordinate only if the input round-trips through it.
 Normalized coordinates are *not* rounded to half. As in dense preprocessing,
-subtract and scale in double, then round once to float. The stored reference
-of a finished map is the usual dense float32 tensor.
+subtract and scale in double, then round once to float. The finished map may retain
+these exact inputs and decode them to float32 on demand.
 """
 from __future__ import annotations
 
@@ -37,11 +37,11 @@ extern "C" __global__ void read_rows(
 
 // Lossless half storage only. Sum the original double values, never
 // the narrowed values. Preserve signed zeros and reject every NaN/Inf.
-extern "C" __global__ void pack_exact(const double* x, unsigned short* raw, int* bad, int n) {
+extern "C" __global__ void pack_exact(const void* x, unsigned short* raw, int* bad, int n, int wide) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     bool reject = false;
     if (i < n) {
-        double value = x[i];
+        double value = wide ? ((const double*)x)[i] : ((const float*)x)[i];
         unsigned short h;
         asm("cvt.rn.f16.f64 %0, %1;" : "=h"(h) : "d"(value));
         raw[i] = h;
@@ -105,6 +105,10 @@ def _upload(src, dev):
 
 class AffineRows:
     """Private read-only row source. Gather indices are produced by the fitter."""
+
+    @property
+    def is_cuda(self) -> bool:
+        return self.device.type == "cuda"
 
     def __init__(self, raw, shift, scale, index=None):
         self.raw, self.shift, self.scale, self.index = raw, shift, scale, index
@@ -194,19 +198,19 @@ def _materialize(source, rows, shift, scale):
 def _expand(source, rows, shift, scale, reference=None):
     """Write normalized reference rows in their physical list order.
 
-    The input already passed the lossless packing check. Use the very
-    same double shift and reciprocal as the device and round only at
+    Both the original float32 upload and losslessly packed rows use
+    the same double shift and reciprocal as the device. Round only at
     the destination. No device or array context escapes to this worker.
     """
-    n, d = len(rows), len(shift)
+    n, d = (len(source) if rows is None else len(rows)), len(shift)
     if reference is None:
         reference = np.empty((n, d), dtype=np.float32)
     step = max(1, (1 << 20) // max(8 * d, 1))  # a MiB of double workspace
     factor = 1.0 / scale
     for a in range(0, n, step):
-        i = rows[a:a + step]
+        i = slice(a, a + step) if rows is None else rows[a:a + step]
         delta = np.subtract(source[i], shift, dtype=np.float64)
-        np.multiply(delta, factor, out=reference[a:a + len(i)])
+        np.multiply(delta, factor, out=reference[a:a + len(delta)])
     return reference
 
 
@@ -221,7 +225,7 @@ def upload_packed(source, rows, shift, scale, dev):
 
 @contextmanager
 def materialize(saved):
-    """Expand compact inputs while the map no longer needs their features.
+    """Expand the ordered inputs while the map no longer needs their features.
 
     No GPU object is captured. Exit joins the worker even if the solver
     fails and the caller has to free space before retrying.
@@ -237,24 +241,41 @@ def materialize(saved):
         yield worker.submit(_expand, source, rows, shift, scale, reference)
 
 
+def stage_rows(X, dev):
+    """Keep a non-packable float32 upload for the full-precision fit."""
+    result = _stage(X, dev, retain=xp.native())
+    if isinstance(result, AffineRows):
+        return result, result.shift, result.scale
+    return result
+
+
 def pack_rows(X, dev):
     """Use compact rows only when the half representation and normalization are exact."""
+    return _stage(X, dev, retain=False)
+
+
+def _stage(X, dev, *, retain):
     n, d = X.shape
     step = _step(d)
     total = xp.zeros(d, device=dev, dtype=xp.float64)
     bad = xp.zeros((), device=dev, dtype=xp.int32)
     raw = None
-    for a, block in _upload(X, dev):
-        x = block.double().contiguous()
+    blocks = _upload(X, dev)
+    for a, block in blocks:
+        x = (block if block.dtype == xp.float32 else block.double()).contiguous()
         h = xp.empty_like(x, dtype=xp.float16) if raw is None else raw[a:a+len(x)]
-        if not _launch_ex(_READ, b"pack_exact", (x, h, bad), (x.numel(),), (x.numel()+255)//256, 256):
+        if not _launch_ex(_READ, b"pack_exact", (x, h, bad), (x.numel(), int(x.dtype == xp.float64)), (x.numel()+255)//256, 256):
             raise RuntimeError("CUDA kernel launch failed")
         if raw is None:
             if bool(bad):
+                if retain and block.dtype == xp.float32:
+                    from ._native.queries import resident
+                    del h
+                    return resident(x, blocks, n)
                 return None
             raw = xp.empty((n, d), device=dev, dtype=xp.float16)
             raw[:len(x)].copy_(h)
-        total.add_(x.sum(0))
+        total.add_(x.double().sum(0))
     if bool(bad):
         return None
     del block, x, h

@@ -26,6 +26,7 @@ from ._macro import macro_target, pair_scale
 from ._metrics import (
     _center_rows,
     _is_backed_dataset,
+    _is_sparse,
     _materialize_backed,
     _validate_real_dtype,
     normalize_chunk_torch,
@@ -150,7 +151,7 @@ def _intrinsic_dim_w2d(
                 if inv_d.is_cuda:
                     parts.append((float(inv_d[good].mean().item()), int(good.sum())))
                 else:
-                    from ._cpu import det_mean
+                    from ._host.ops import det_mean
                     parts.append((float(det_mean(inv_d[good]).item()), int(good.sum())))
         if parts:
             mean_inv = parts[0][0] if len(parts) == 1 else sum(m * n for m, n in parts) / sum(n for _, n in parts)
@@ -169,6 +170,20 @@ def _resolve_grid_size(grid_size: int | None, n: int, is_cuda: bool) -> int:
     if is_cuda:
         return 1024
     return 256 if n <= 16384 else 512
+
+
+def _normal_rows(source, metric, mean, scale, device, pages):
+    """Materialize the normalized rows in source order, in bounded tiles."""
+    from ._stream import Rows
+    n, d = source.shape
+    rows = xp.empty((n, d), device=device, dtype=xp.float32) if pages is None else Rows(pages, (n, d))
+    step = max(256, (1 << 26) // max(d * 8, 1))
+    for a in range(0, n, step):
+        b = min(a + step, n)
+        part = source if a == 0 and b == n else source[a:b]
+        block = normalize_rows_float32(part, metric, mean, scale)
+        rows[a:b] = xp.as_tensor(block, device=device, dtype=xp.float32)
+    return rows
 
 
 def _all_rows_memory(N: int, D: int, k: int, n_patch: int, grid_size: int | None = None) -> int:
@@ -315,12 +330,12 @@ def _run_optimization(
     attraction = None
     landmarks = None
     if dev.type == "cpu" and out_dim in (2, 3):
-        from ._cpu import Attraction, Landmarks, jacobs_step_cpu, lmc_grad_bal_cpu, lmc_pop_grad_cpu
+        from ._spatial_cpu import Attraction, Landmarks, jacobs_step_cpu, lmc_grad_bal_cpu, lmc_pop_grad_cpu
         if edge_src.numel() > 0:
             attraction = Attraction(N, edge_src, edge_dst, edge_w)
         landmarks = Landmarks(lm_idx, B_vals, lm_mass)
     elif dev.type == "cpu":
-        from ._cpu import jacobs_step_cpu, lmc_grad_bal_cpu, lmc_pop_grad_cpu
+        from ._spatial_cpu import jacobs_step_cpu, lmc_grad_bal_cpu, lmc_pop_grad_cpu
 
     cuda_att = None
     grad_att_buf = None
@@ -505,7 +520,7 @@ def _run_optimization(
                 else:
                     zn = (zl * zl).sum(dim=1)
                     if zl.device.type == "cpu":
-                        from ._cpu import mm_bt
+                        from ._host.ops import mm_bt
                         zdot = mm_bt(zl, zl)
                     else:
                         zdot = zl @ zl.T
@@ -516,7 +531,7 @@ def _run_optimization(
                         sz = xp.sqrt((W_p * az_c.square()).sum() + 1e-12)
                         rc = (W_p * az_c * Bp_mat).sum() / sz
                     else:
-                        from ._cpu import det_sum
+                        from ._host.ops import det_sum
                         az_c = az - det_sum(W_p * az)
                         sz = xp.sqrt(det_sum(W_p * az_c.square()) + 1e-12)
                         rc = det_sum(W_p * az_c * Bp_mat) / sz
@@ -794,7 +809,7 @@ def _run_optimization(
                 R_l = xp.sqrt((diff_l * diff_l).sum(dim=-1) + 1e-6)
                 A_l = xp.sqrt(R_l + 1e-2)
                 mf = B_mask.to(xp.float32)
-                _ms = (lambda t: t.sum()) if is_cuda else __import__("meridian._cpu", fromlist=["det_sum"]).det_sum
+                _ms = (lambda t: t.sum()) if is_cuda else __import__("meridian._host.ops", fromlist=["det_sum"]).det_sum
                 cnt_m = _ms(mf).clamp_min(1.0)
                 mu_a = _ms(A_l * mf) / cnt_m
                 A_c = (A_l - mu_a) * mf
@@ -858,7 +873,7 @@ def _run_optimization(
                 else:
                     zn = (Z_live * Z_live).sum(dim=1)
                     if Z_live.device.type == "cpu":
-                        from ._cpu import mm_bt
+                        from ._host.ops import mm_bt
                         zldot = mm_bt(Z_live, Z_live)
                     else:
                         zldot = Z_live @ Z_live.T
@@ -869,7 +884,7 @@ def _run_optimization(
                         sig_z = xp.sqrt((W_p * Az_c.square()).sum() + 1e-12)
                         rz = (W_p * Az_c * Bp_mat).sum() / sig_z
                     else:
-                        from ._cpu import det_sum
+                        from ._host.ops import det_sum
                         Az_c = Az - det_sum(W_p * Az)
                         sig_z = xp.sqrt(det_sum(W_p * Az_c.square()) + 1e-12)
                         rz = det_sum(W_p * Az_c * Bp_mat) / sig_z
@@ -1026,15 +1041,14 @@ class MERIDIAN:
 
     @xp.entry
     def fit(self, X) -> "MERIDIAN":
-        from scipy import sparse
-
         metric = validate_metric(getattr(self, "metric", "euclidean"))
+        self.fit_backend_ = "native" if xp.native() else ("native" if self._every_row_device().type == "cuda" else "cpu")
         self.fit_route_ = {"rows": "all", "reason": None}
         if metric == "precomputed":
             return self._fit_reference(X, atlas=False)
 
         is_backed = _is_backed_dataset(X)
-        if sparse.issparse(X) or is_backed:
+        if _is_sparse(X) or is_backed:
             if len(X.shape) != 2:
                 raise ValueError(f"Expected 2D sparse matrix (N, D), got shape {X.shape}")
         else:
@@ -1059,6 +1073,7 @@ class MERIDIAN:
         N = int(X.shape[0])
         self._fit_streamed = False
         reason = self._optimize_every_row(X)
+        self.fit_backend_ = "native" if xp.native() else ("native" if self._every_row_device().type == "cuda" else "cpu")
         self.fit_route_ = {"rows": "all", "reason": reason}
         if reason is None:
             if self._fit_streamed:
@@ -1081,7 +1096,7 @@ class MERIDIAN:
         return self
 
     def _every_row_device(self) -> xp.device:
-        """The device for maps of every row. On a GPU they need cuda-bindings; without them the CPU is faster than PyTorch's own operations on the GPU."""
+        """Return the host if the CUDA driver cannot launch the every-row kernels."""
         from ._opt_cuda import _get_driver
 
         dev = get_device(self.device_str)
@@ -1095,7 +1110,7 @@ class MERIDIAN:
             return "only for 2-D maps with at most 64 neighbours, without compression and core"
         dev, N, D = self._every_row_device(), int(X.shape[0]), int(X.shape[1])
         if dev != get_device(self.device_str):
-            warnings.warn('The GPU needs cuda-bindings (pip install "meridian-embed[cuda]"); fitting on the CPU instead.', RuntimeWarning, stacklevel=4)
+            warnings.warn('The CUDA driver is unavailable; fitting on the CPU instead.', RuntimeWarning, stacklevel=4)
         xp.require_backend(dev)
         need = _all_rows_memory(N, D, self.n_neighbors, default_n_macro(N, self.n_macro), grid_size=self.grid_size)
         if dev.type == "cuda":
@@ -1105,8 +1120,10 @@ class MERIDIAN:
             raw_free = xp.cuda.mem_get_info(dev)[0]
             free = raw_free + xp.cuda.memory_reserved(dev) - xp.cuda.memory_allocated(dev)
         else:
-            from ._kernels_cpu import compile_ahead
-            compile_ahead(free_memory())
+            from . import _host
+            if not _host.available():
+                from ._kernels_cpu import compile_ahead
+                compile_ahead(free_memory())
             raw_free = free = free_memory()
         if dev.type != "cuda":
             if need > free:
@@ -1117,7 +1134,7 @@ class MERIDIAN:
             except (MeshCrowdingFallback, MemoryError, RuntimeError) as exc:
                 if isinstance(exc, MeshCrowdingFallback):
                     return str(exc)
-                if isinstance(exc, (MemoryError, xp.cuda.OutOfMemoryError)) or "out of memory" in str(exc).lower():
+                if isinstance(exc, MemoryError) or xp.allocation_error(exc) or "out of memory" in str(exc).lower():
                     return f"out of main memory with all {N:,} rows ({type(exc).__name__}), {free / 2**30:.1f} GB were free"
                 raise
 
@@ -1190,6 +1207,7 @@ class MERIDIAN:
         self._dev_cache = None
         return self
 
+    @xp.entry
     def _fit_reference(
         self,
         X_arr,
@@ -1205,14 +1223,13 @@ class MERIDIAN:
         pages=None,
     ):
         """start: with all_rows, the map to start from; X_arr then holds rows as transform() prepares them, and n_epochs is the length of the whole run."""
-        from scipy import sparse
-
         self._is_atlas = atlas
         self.has_latent_structure_ = True
         out_dim = int(getattr(self, "n_components", 2))
         metric = getattr(self, "metric", "euclidean")
         dev = self._every_row_device() if all_rows else get_device(self.device_str)
         knn_valid = None
+        rebuild = False
         is_cuda = dev.type == "cuda"
         mass_pt_t: xp.Tensor | None = None
         if sample_weights is not None:
@@ -1258,11 +1275,11 @@ class MERIDIAN:
             knn_dists_loc = knn_dists
         else:
             # Chunked float64 statistics + single float32 device/host buffer (6x lower RAM/VRAM on wide dense & sparse CSR!)
-            is_sp = sparse.issparse(X_arr)
+            is_sp = _is_sparse(X_arr)
             is_backed_x = _is_backed_dataset(X_arr)
             if is_sp or is_backed_x:
                 N, D = int(X_arr.shape[0]), int(X_arr.shape[1])
-                X_src = X_arr.tocsr() if (is_sp and not sparse.isspmatrix_csr(X_arr)) else X_arr
+                X_src = X_arr.tocsr() if is_sp else X_arr
             else:
                 X_src = np.asarray(X_arr)
                 if X_src.ndim != 2:
@@ -1280,14 +1297,17 @@ class MERIDIAN:
                     X_t = Rows(pages, (N, D))
                     X_t.source.host.copy_(xp.as_tensor(X_src, dtype=xp.float32))
             elif is_cuda and not is_sp and not is_backed_x:
-                X_t = None
+                staged = None
                 if pages is None and all_rows and metric == "euclidean" and x_mean_override is None and x_scale_override is None:
-                    from ._affine import AffineRows, pack_rows
-                    from ._screen import screen_fast
-                    if screen_fast(N, D, dev):
-                        X_t = pack_rows(X_src, dev)
-                if X_t is not None:
-                    self._x_mean, self._x_scale = X_t.shift.cpu().numpy().astype(np.float64), X_t.scale
+                    from ._affine import stage_rows
+                    from ._screen import supported
+                    if supported(N, D, dev):
+                        staged = stage_rows(X_src, dev)
+                if staged is not None:
+                    rebuild = True
+                    X_t, shift, self._x_scale = staged
+                    self._x_mean = shift.cpu().numpy().astype(np.float64)
+                    del staged, shift
                 else:
                     # Chunked on-GPU float64 centering -> 65x faster than CPU NumPy AND <=128 MB transient VRAM!
                     step_n = max(512, (1 << 24) // max(D, 1))
@@ -1322,7 +1342,7 @@ class MERIDIAN:
                             if c64.is_cuda:
                                 sq_sum.add_((c64 * c64).sum())
                             else:
-                                from ._cpu import det_sum
+                                from ._host.ops import det_sum
                                 sq_sum.add_(det_sum(c64 * c64))
                             X_t[a:b] = c64.float()
                         x_scale = math.sqrt(max(float(sq_sum.item()) / float(max(N * D, 1)), 0.0))
@@ -1360,14 +1380,7 @@ class MERIDIAN:
                     x_mean, x_scale = preprocess_fit_stats(X_src, metric)
                 self._x_mean = x_mean
                 self._x_scale = x_scale
-                from ._stream import Rows
-                X_t = xp.empty((N, D), device=dev, dtype=xp.float32) if pages is None else Rows(pages, (N, D))
-                step_n = max(256, (1 << 26) // max(D * 8, 1))
-                for a in range(0, N, step_n):
-                    b = min(a + step_n, N)
-                    part = X_src if (is_sp and a == 0 and b == N) else X_src[a:b]
-                    blk_f32 = normalize_rows_float32(part, metric, x_mean, x_scale)
-                    X_t[a:b] = xp.as_tensor(blk_f32, device=dev, dtype=xp.float32)
+                X_t = _normal_rows(X_src, metric, x_mean, x_scale, dev, pages)
 
             first = copy_of = None
             if all_rows:
@@ -1417,9 +1430,9 @@ class MERIDIAN:
             if pages is not None:
                 knn_idx_loc, knn_dists_loc = knn_idx.head(k_eff), knn_dists.head(k_eff)
             else:
-                knn_idx_loc = knn_idx[:, :k_eff] if (all_rows and is_cuda) else knn_idx[:, :k_eff].contiguous()
-                knn_dists_loc = knn_dists[:, :k_eff] if (all_rows and is_cuda) else knn_dists[:, :k_eff].contiguous()
-            self._ref_ht_weights = None if atlas else np.ones(N, dtype=np.float64)
+                knn_idx_loc = knn_idx[:, :k_eff] if all_rows else knn_idx[:, :k_eff].contiguous()
+                knn_dists_loc = knn_dists[:, :k_eff] if all_rows else knn_dists[:, :k_eff].contiguous()
+            self._ref_ht_weights = None if (atlas or all_rows) else np.ones(N, dtype=np.float64)
             if atlas:
                 from ._atlas import fit_atlas_sinkhorn_dual, fit_atlas_sinkhorn_gamma
                 self._sinkhorn_dual = fit_atlas_sinkhorn_dual(
@@ -1433,11 +1446,7 @@ class MERIDIAN:
                     self._ood_state = fit_ood_state(knn_idx_loc, knn_dists_loc)          # now: the graph does not keep the distances
             if mass_pt_t is not None:
                 mass_pt_t = mass_pt_t * (float(N) / mass_pt_t.sum().clamp_min(1e-12))
-            if all_rows and not is_cuda:
-                graph = SharedNeighborGraph(knn_idx, knn_dists, k_eff)
-                del knn_dists
-                graph.symmetrise()
-            elif not all_rows:
+            if not all_rows:
                 edge_src, edge_dst, edge_w, sigma = calibrate_hybrid_affinities(
                     knn_idx, knn_dists, k_local=k_eff, mass_pt=mass_pt_t,
                 )
@@ -1447,14 +1456,17 @@ class MERIDIAN:
             self._w_iso = float(w_2d)
             if all_rows:
                 del knn_dists_loc
-                if is_cuda:
-                    if pages is not None:
-                        graph = SharedNeighborGraph.from_pages(knn_idx, knn_dists, k_eff, pages)
-                        pages.drop(knn_dists)
-                        del knn_dists
-                    else:
-                        graph = SharedNeighborGraph(knn_idx, knn_dists, k_eff, reuse_distances=True)
-                        del knn_dists, graph.sigma
+                if pages is not None:
+                    graph = SharedNeighborGraph.from_pages(knn_idx, knn_dists, k_eff, pages)
+                    pages.drop(knn_dists)
+                    del knn_dists
+                else:
+                    graph = SharedNeighborGraph(knn_idx, knn_dists, k_eff, reuse_distances=True)
+                    del knn_dists, graph.sigma
+            else:
+                # Only the local prefix is used for the remaining geometry
+                # and query diagnostics. It already owns its storage.
+                del knn_idx, knn_dists
 
             # 2. Unified density-tempered macro patches across CPU and GPU (closes backend centroid gap!)
             macro_centroids, macro_assign, _ = density_tempered_seeding(
@@ -1488,12 +1500,12 @@ class MERIDIAN:
                             X_t, macro_centroids, k_soft=4, mass_pt=mass_pt_t,
                         )
                         self._macro_assign_ref = macro_assign.detach().cpu()
-                    alpha_pt = (B_vals * geo_diag["alpha_patch"].to(dev)[lm_idx]).sum(dim=1)
+                    alpha_pt = (B_vals * xp.migrate(geo_diag["alpha_patch"]).to(dev)[lm_idx]).sum(dim=1)
             else:
                 with xp.no_grad():
                     cn = (macro_centroids * macro_centroids).sum(dim=1)
                     D_macro = xp.sqrt(
-                        xp.clamp(cn.unsqueeze(1) + cn.unsqueeze(0) - 2.0 * (macro_centroids @ macro_centroids.T if macro_centroids.is_cuda else __import__("meridian._cpu", fromlist=["mm_bt"]).mm_bt(macro_centroids, macro_centroids)), min=0.0)
+                        xp.clamp(cn.unsqueeze(1) + cn.unsqueeze(0) - 2.0 * (macro_centroids @ macro_centroids.T if macro_centroids.is_cuda else __import__("meridian._host.ops", fromlist=["mm_bt"]).mm_bt(macro_centroids, macro_centroids)), min=0.0)
                     )
                     D_macro.fill_diagonal_(0.0)
                 alpha_geo = 0.0
@@ -1505,9 +1517,9 @@ class MERIDIAN:
                     straight = xp.cdist(macro_centroids.double(), macro_centroids.double()).fill_diagonal_(1.0).clamp_min(1e-30)
                     stretch = xp.nan_to_num(D_macro.double() / straight, posinf=1e6).clamp_(1.0, 1e6).fill_diagonal_(1.0)
                 if links is None or stretch is not None:
-                    links = FarLinks(X_t, row_list, k_eff, seed=self.seed, patch=macro_assign, stretch=stretch, defer_reverse=is_cuda)
-                    if is_cuda and links.levels:
-                        links.to = links.to.cpu()
+                    if pages is not None and links is not None and links.levels:
+                        pages.drop(links.to)
+                    links = FarLinks(X_t, row_list, k_eff, seed=self.seed, patch=macro_assign, stretch=stretch, defer_reverse=True)
 
         self.alpha_geo_ = float(alpha_geo)
         self.geodesic_diag_ = geo_diag
@@ -1606,7 +1618,7 @@ class MERIDIAN:
                 if Y.is_cuda:
                     y_std = Y.std().clamp_min(1e-6)
                 else:
-                    from ._cpu import det_std
+                    from ._host.ops import det_std
                     y_std = det_std(Y).clamp_min(1e-6)
                 Y = Y * (R0_init / y_std)
                 gen_cpu = xp.Generator(device="cpu").manual_seed(self.seed + 17)
@@ -1628,11 +1640,20 @@ class MERIDIAN:
             if all_rows:
                 from ._allrows import linked_reach, typical_group
                 from ._population import spectral_component_partition
-                between = graph.patch_weights(lm_idx[:, 0], M_macro, keep=is_cuda)
+                between = graph.patch_weights(lm_idx[:, 0], M_macro, keep=True)
                 if is_cuda:
                     del knn_idx
-                    if pages is None:
-                        graph.p = graph.p.cpu()
+                else:
+                    # The last read of the directed graph was patch_weights.
+                    # Finalize both adjacencies before allocating targets, so
+                    # their temporary arrays never overlap the target table.
+                    graph.symmetrise()
+                    graph.p = None
+                    graph.compact_host()
+                    mask = graph.host_mask
+                    if links.levels:
+                        links._reverse()
+                        links.compact()
                 levels = spectral_component_partition(None, None, None, lm_idx, N, M_macro, k_knn=k_eff, out_dim=out_dim, patch_w=between)
                 # A group is torn under a kernel wider than itself: the first kernel stays one level of links, a factor 4, below the typical one. The patches of a
                 # finished map keep their arrangement.
@@ -1703,9 +1724,9 @@ class MERIDIAN:
                         order = xp.argsort(flat)
                         ranks = xp.empty_like(flat)
                         hd_w = (1.0 - w_2d) * (1.0 - alpha_pair) if (alpha_pt is not None and X_t is not None) else ((1.0 - w_2d) * (1.0 - alpha_pt.unsqueeze(1)) if alpha_pt is not None else high_dim)
-                        _dsum = (lambda t: t.sum()) if is_cuda else __import__("meridian._cpu", fromlist=["det_sum"]).det_sum
-                        _dmean = (lambda t: t.mean()) if is_cuda else __import__("meridian._cpu", fromlist=["det_mean"]).det_mean
-                        _dstd = (lambda t: t.std()) if is_cuda else __import__("meridian._cpu", fromlist=["det_std"]).det_std
+                        _dsum = (lambda t: t.sum()) if is_cuda else __import__("meridian._host.ops", fromlist=["det_sum"]).det_sum
+                        _dmean = (lambda t: t.mean()) if is_cuda else __import__("meridian._host.ops", fromlist=["det_mean"]).det_mean
+                        _dstd = (lambda t: t.std()) if is_cuda else __import__("meridian._host.ops", fromlist=["det_std"]).det_std
                         if mass_pt_t is not None:
                             wf_row = mass_pt_t / _dsum(mass_pt_t).clamp_min(1e-12)
                             wf_flat = wf_row.unsqueeze(1).expand(N, L).reshape(-1)
@@ -1737,8 +1758,8 @@ class MERIDIAN:
                             ord_f = xp.argsort(vals_f)
                             rk_f = xp.empty_like(vals_f)
                             rk_f[ord_f] = xp.linspace(0.0, 1.0, vals_f.numel(), device=dev, dtype=xp.float32)
-                            _dm = (lambda t: t.mean()) if is_cuda else __import__("meridian._cpu", fromlist=["det_mean"]).det_mean
-                            _ds = (lambda t: t.std()) if is_cuda else __import__("meridian._cpu", fromlist=["det_std"]).det_std
+                            _dm = (lambda t: t.mean()) if is_cuda else __import__("meridian._host.ops", fromlist=["det_mean"]).det_mean
+                            _ds = (lambda t: t.std()) if is_cuda else __import__("meridian._host.ops", fromlist=["det_std"]).det_std
                             rk_f = (rk_f - _dm(rk_f)) / _ds(rk_f).clamp_min(1e-6)
                             raw_f = xp.sqrt(vals_f + 1e-6)
                             raw_f = (raw_f - _dm(raw_f)) / _ds(raw_f).clamp_min(1e-6)
@@ -1747,7 +1768,7 @@ class MERIDIAN:
                             B_tgt.reshape(-1)[idx_f] = comb_f
                         B_tgt = B_tgt.contiguous()
 
-                _ps = (lambda t: t.sum()) if is_cuda else __import__("meridian._cpu", fromlist=["det_sum"]).det_sum
+                _ps = (lambda t: t.sum()) if is_cuda else __import__("meridian._host.ops", fromlist=["det_sum"]).det_sum
                 m_w = lm_mass / _ps(lm_mass).clamp_min(1e-12)
                 W_p = (m_w.unsqueeze(1) * m_w.unsqueeze(0)) * (1.0 - xp.eye(M_macro, device=dev, dtype=xp.float32)) * finite_macro.to(xp.float32)
                 w_p_sum = _ps(W_p)
@@ -1799,38 +1820,69 @@ class MERIDIAN:
                     pages.finish(X_t.source)
                 elif is_cuda:
                     from ._affine import AffineRows, materialize
-                    from ._edge_storage import compress
-                    compact = isinstance(X_t, AffineRows)
-                    ref_src_rows = (row_of if first is None else first[row_of]).to(xp.int32).cpu()
-                    saved = (X_src, ref_src_rows.numpy(), X_t.shift.cpu().numpy(), X_t.scale) if compact else X_t.cpu()
-                    aside = [saved, row_of.cpu(), None if copy_of is None else copy_of.cpu()]                    # not needed on the device until the map is done
-                    del saved, X_t, row_of, row_list, first, copy_of, macro_assign, pop_state
-                    near = graph.idx[:, ranks].cpu()                                     # before the graph is packed
-                    graph.p = graph.p.to(dev)
-                    graph.symmetrise()
-                    graph.p = None
-                    graph.held()
-                    compress(graph)
-                    if links.levels:
-                        links.to = links.to.to(dev)
-                        links._reverse()
-                        links.compact()
-                    with materialize(aside[0]) as ready:
+                    from ._edge_storage import compress, rank_columns
+                    from ._screen import supported
+                    if (xp.native() and self._n_probe_eff == len(ivf_centroids)
+                            and xp.is_tensor(X_t) and X_t.is_contiguous()
+                            and supported(*X_t.shape, dev)):
+                        # With every list probed, projection uses this exact
+                        # layout. Do not transfer the rows twice.
+                        from ._native.reference import Reference
+                        saved = Reference(X_t)
+                        rebuild = False
+                    elif xp.native() and isinstance(X_t, AffineRows) and X_t.index is None:
+                        # Every raw entry has already round-tripped through
+                        # half exactly, and the list order is now physical.
+                        from ._native.reference import Reference
+                        saved = Reference(X_t.raw.cpu().numpy(), self._x_mean, self._x_scale)
+                        rebuild = False
+                    elif rebuild:
+                        # Same double shift, reciprocal and rounding. Build the
+                        # checkpoint in parallel, never reread a backed source.
+                        ref_src_rows = (row_of if first is None else first[row_of]).to(xp.int32).cpu()
+                        saved = X_src, ref_src_rows.numpy(), self._x_mean, self._x_scale
+                    else:
+                        saved = X_t.cpu()
+                    del X_t, row_list, first, macro_assign, pop_state
+                    aside = None
+                    with materialize(saved) as ready:
+                        graph.symmetrise()
+                        graph.p = None
+                        graph.held()
+                        compress(graph)
+                        if links.levels:
+                            links._reverse()
+                            links.compact()
                         Y = optimize_all_rows(Y, graph, links, **how)
+                        near = rank_columns(graph, ranks)
                         del how, graph, links
-                        Y = ascend(Y, near.to(dev), k_eff, known, n_total if n_epochs is None else n_epochs)
-                        if compact:
-                            aside[0] = xp.from_numpy(ready.result())
-                    del ready, near
-                    row_of, copy_of = (t if t is None else t.to(dev) for t in aside[1:])
+                        Y = ascend(Y, near, k_eff, known, n_total if n_epochs is None else n_epochs)
+                        reference = xp.from_numpy(ready.result()) if rebuild else saved
+                    del ready, near, saved
                 else:
-                    aside = [X_t, row_of, copy_of]
-                    near = knn_idx[:, ranks]
-                    del knn_idx, X_t, row_list, first, macro_assign, pop_state
+                    # Dense source rows are already resident. Materialize
+                    # their normalized copy after the forces, using the same
+                    # source-order tiles (including the same FP reductions).
+                    # Do not make another pass over a backed or sparse source.
+                    rebuild = not is_sp and not is_backed_x
+                    aside = [None if rebuild else X_t, row_of, copy_of]
+                    del X_t, row_list, macro_assign, pop_state
                     Y = optimize_all_rows(Y, graph, links, **how)
                     del how, graph, links
+                    # Decode only the requested ranks after releasing all
+                    # other force tables and Fourier fields.
+                    near = knn_idx[:, ranks]
+                    if mask is not None:
+                        near.bitwise_and_(mask)
+                    del knn_idx
                     Y = ascend(Y, near, k_eff, known, n_total if n_epochs is None else n_epochs)
                     del near
+                    if rebuild:
+                        in_order = (xp.as_tensor(X_src, dtype=xp.float32) if start is not None
+                                    else _normal_rows(X_src, metric, x_mean, x_scale, dev, None))
+                        aside[0] = in_order[row_of if first is None else first[row_of]]
+                        del in_order
+                    del first
             else:
                 Y = _run_optimization(
                     Y=Y, N=N, out_dim=out_dim, dev=dev,
@@ -1857,7 +1909,7 @@ class MERIDIAN:
             if Z_final.is_cuda:
                 zd = xp.sqrt(xp.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * (Z_final @ Z_final.T), min=0.0))
             else:
-                from ._cpu import mm_bt
+                from ._host.ops import mm_bt
                 zd = xp.sqrt(xp.clamp(zn.unsqueeze(1) + zn.unsqueeze(0) - 2.0 * mm_bt(Z_final, Z_final), min=0.0))
             R0_final = float(xp.median(zd[zd > 1e-6]).item()) if (zd > 1e-6).any() else R0_init
 
@@ -2008,7 +2060,7 @@ class MERIDIAN:
         want = get_device(self.device_str)
         dev = self._every_row_device() if getattr(self, "_every_row", False) else want
         if dev != want:
-            warnings.warn('The GPU needs cuda-bindings (pip install "meridian-embed[cuda]"); placing new rows on the CPU instead.', RuntimeWarning, stacklevel=4)
+            warnings.warn('The CUDA driver is unavailable; placing new rows on the CPU instead.', RuntimeWarning, stacklevel=4)
         if dev.type != "cuda" or not getattr(self, "_every_row", False):
             return dev
         N, D = self._X_ref.shape
@@ -2022,7 +2074,12 @@ class MERIDIAN:
             warnings.warn(f"Query chunk ({q_stream:,} of {n_queries:,} rows) needs about {(q_bytes + 3e8) / 2**30:.1f} GB of GPU memory, {free / 2**30:.1f} GB are free; "
                           "placing new rows on the CPU.", RuntimeWarning, stacklevel=4)
             return xp.device("cpu")
-        need = N * (4 * D + 110) + q_bytes + 3e8
+        copy_width = 4 * D
+        if xp.native():
+            from ._native.reference import resident
+            if resident(self._X_ref, dev) is not None:
+                copy_width = 0
+        need = N * (copy_width + 110) + q_bytes + 3e8
         if need <= free:
             return dev
         warnings.warn(f"The {N:,} reference rows need about {need / 2**30:.1f} GB of GPU memory, {free / 2**30:.1f} GB are free; "
@@ -2042,10 +2099,24 @@ class MERIDIAN:
             self._rebuild_query_state(dev)
         sr = self._shift_ref.to(dev) if is_pre else self.__dict__.get("_shift_ref_cache")
         if sr is not None and sr.device != dev:
-            sr = sr.to(dev)
+            sr = xp.migrate(sr).to(dev)
         if getattr(self, "_every_row", False) and dev.type == "cuda":
             from ._list_search import transfer_reference
-            reference = transfer_reference(self._X_ref, dev)
+            from ._screen import supported
+            # A full product consumes rows. Selected lists consume
+            # columns. Never transpose a complete matrix just to undo it.
+            dense = (xp.native() and self._n_probe_eff >= len(self._ivf_centroids)
+                     and supported(*self._X_ref.shape, dev))
+            if dense:
+                from ._native.reference import resident
+                reference = resident(self._X_ref, dev)
+                if reference is None:
+                    from ._native.reference import unpack_into
+                    reference = xp.empty(self._X_ref.shape, device=dev, dtype=xp.float32)
+                    if not unpack_into(self._X_ref, reference):
+                        reference.copy_(self._X_ref)
+            else:
+                reference = transfer_reference(self._X_ref, dev)
         else:
             reference = None if self._X_ref is None else self._X_ref.to(dev)
         st = {
@@ -2088,8 +2159,6 @@ class MERIDIAN:
         chunk_size: int = 4096,
     ) -> dict[str, np.ndarray]:
         """Zero-drift online local-mode projection, calibrated novelty, and distortion diagnostics."""
-        from scipy import sparse
-
         if n_newton < 0 or chunk_size < 1:
             raise ValueError("Expected nonnegative n_newton and positive chunk_size")
         metric = getattr(self, "metric", "euclidean")
@@ -2106,7 +2175,7 @@ class MERIDIAN:
                                         return_diagnostics, chunk_size=chunk_size, q_valid=q_valid)
             return {name: value.cpu().numpy() for name, value in out.items()}
 
-        is_sp = sparse.issparse(X_new)
+        is_sp = _is_sparse(X_new)
         is_backed = _is_backed_dataset(X_new)
         if not getattr(self, "has_latent_structure_", True):
             shp = X_new.shape if (is_sp or is_backed) else np.asarray(X_new).shape
@@ -2141,7 +2210,7 @@ class MERIDIAN:
                     compute_ift=compute_ift,
                     diagnostics=return_diagnostics,
                 )
-            X_src = X_new.tocsr() if (is_sp and not sparse.isspmatrix_csr(X_new)) else X_new
+            X_src = X_new.tocsr() if is_sp else X_new
             M, D = int(X_src.shape[0]), int(X_src.shape[1])
         else:
             X_src = np.asarray(X_new)
@@ -2298,7 +2367,10 @@ class MERIDIAN:
             pickle.dump(state, f, protocol=5)
 
     @staticmethod
+    @xp.on_host
     def _migrate_state(raw: dict) -> dict:
+        raw.pop("_dev_cache", None)
+        raw = xp.migrate(raw)
         # Backward compatibility for pre-v0.8 pickles storing "_shift_ref" directly in __dict__
         if "_shift_ref" in raw:
             raw["_shift_ref_cache"] = raw.pop("_shift_ref")
@@ -2326,11 +2398,165 @@ class MERIDIAN:
         self._dev_cache = None
 
     @classmethod
+    def _load_legacy_torch_pickle(cls, f):
+        """Decode legacy pre-0.25.0 PyTorch CPU tensor pickles without PyTorch installed."""
+        import collections
+        import io
+        import struct
+        import zipfile
+
+        _STORAGES = {
+            "FloatStorage": np.float32,
+            "DoubleStorage": np.float64,
+            "HalfStorage": np.float16,
+            "LongStorage": np.int64,
+            "IntStorage": np.int32,
+            "ShortStorage": np.int16,
+            "ByteStorage": np.uint8,
+            "CharStorage": np.int8,
+            "BoolStorage": np.bool_,
+            "UntypedStorage": np.uint8,
+        }
+
+        class _Storage:
+            def __init__(self, data: np.ndarray):
+                self.data = data
+
+        class _TypedStorage:
+            def __init__(self, dtype):
+                self.dtype = np.dtype(dtype)
+
+        def _storage_dtype(st_cls) -> np.dtype:
+            if isinstance(st_cls, _TypedStorage):
+                return st_cls.dtype
+            return np.dtype(np.uint8)
+
+        def _load_from_bytes(blob: bytes):
+            bio = io.BytesIO(blob)
+            if zipfile.is_zipfile(bio):
+                bio.seek(0)
+                with zipfile.ZipFile(bio, "r") as zf:
+                    names = zf.namelist()
+                    pkl_name = next((n for n in names if n.endswith("/data.pkl") or n == "data.pkl"), None)
+                    if pkl_name is None:
+                        raise RuntimeError("Unrecognized legacy PyTorch checkpoint archive (missing data.pkl).")
+                    prefix = pkl_name[:-len("data.pkl")]
+                    loaded = {}
+
+                    class _ZipInner(pickle.Unpickler):
+                        def find_class(self, module, name):
+                            if module == "torch" and name in _STORAGES:
+                                return _TypedStorage(_STORAGES[name])
+                            if module == "torch" and name == "Size":
+                                return tuple
+                            if module == "collections" and name == "OrderedDict":
+                                return collections.OrderedDict
+                            if module == "torch._utils" and name in ("_rebuild_tensor_v2", "_rebuild_tensor"):
+                                return _rebuild
+                            return super().find_class(module, name)
+
+                        def persistent_load(self, pid):
+                            if isinstance(pid, tuple) and len(pid) >= 5 and pid[0] == "storage":
+                                _, st_cls, key, _loc, numel = pid[:5]
+                                if key not in loaded:
+                                    raw_bytes = zf.read(f"{prefix}data/{key}")
+                                    dt = _storage_dtype(st_cls)
+                                    loaded[key] = _Storage(np.frombuffer(raw_bytes, dtype=dt, count=int(numel)).copy())
+                                return loaded[key]
+                            raise RuntimeError(f"Unsupported legacy PyTorch persistent storage record: {pid!r}")
+
+                    return _ZipInner(io.BytesIO(zf.read(pkl_name))).load()
+
+            # PyTorch's standard pickle.dump(tensor) legacy 5-record stream inside _load_from_bytes
+            bio.seek(0)
+            _magic = pickle.load(bio)
+            _proto = pickle.load(bio)
+            _sysinfo = pickle.load(bio)
+            specs = {}
+
+            class _LegacyInner(pickle.Unpickler):
+                def find_class(self, module, name):
+                    if module == "torch" and name in _STORAGES:
+                        return _TypedStorage(_STORAGES[name])
+                    if module == "torch" and name == "Size":
+                        return tuple
+                    if module == "collections" and name == "OrderedDict":
+                        return collections.OrderedDict
+                    if module == "torch._utils" and name in ("_rebuild_tensor_v2", "_rebuild_tensor"):
+                        return _rebuild
+                    return super().find_class(module, name)
+
+                def persistent_load(self, pid):
+                    if isinstance(pid, tuple) and len(pid) >= 5 and pid[0] == "storage":
+                        _, st_cls, key, _loc, numel = pid[:5]
+                        if key not in specs:
+                            specs[key] = _Storage(np.empty(0, dtype=_storage_dtype(st_cls)))
+                            specs[key]._dt = _storage_dtype(st_cls)
+                            specs[key]._numel = int(numel)
+                        return specs[key]
+                    raise RuntimeError(f"Unsupported legacy PyTorch stream storage record: {pid!r}")
+
+            result = _LegacyInner(bio).load()
+            keys = pickle.load(bio)
+            for key in keys:
+                st = specs[key]
+                n_read = struct.unpack("<q", bio.read(8))[0]
+                dt = st._dt
+                raw_bytes = bio.read(n_read * dt.itemsize)
+                st.data = np.frombuffer(raw_bytes, dtype=dt, count=n_read).copy()
+            return result
+
+        def _rebuild(storage, storage_offset, size, stride, *rest):
+            if not isinstance(storage, _Storage):
+                raise RuntimeError("Unsupported legacy PyTorch tensor storage type.")
+            arr = storage.data
+            item = arr.dtype.itemsize
+            shape = tuple(int(s) for s in size)
+            strides = tuple(int(st) * item for st in stride)
+            base = arr[int(storage_offset):]
+            if 0 in shape:
+                view = np.empty(shape, dtype=arr.dtype)
+            else:
+                view = np.lib.stride_tricks.as_strided(base, shape=shape, strides=strides).copy()
+            return xp.as_tensor(view)
+
+        class _Outer(pickle.Unpickler):
+            def find_class(self, module, name):
+                if module == "torch.storage" and name == "_load_from_bytes":
+                    return _load_from_bytes
+                if module == "torch._utils" and name in ("_rebuild_tensor_v2", "_rebuild_tensor"):
+                    return _rebuild
+                if module == "torch" and name == "Size":
+                    return tuple
+                if module == "torch" and name == "device":
+                    return lambda *a, **kw: "cpu"
+                if module == "torch" and name in _STORAGES:
+                    return _TypedStorage(_STORAGES[name])
+                if module == "collections" and name == "OrderedDict":
+                    return collections.OrderedDict
+                return super().find_class(module, name)
+
+        return _Outer(f).load()
+
+    @classmethod
     def load(cls, path: str) -> "MERIDIAN":
         obj = cls.__new__(cls)
         with open(path, "rb") as f:
-            raw = pickle.load(f)
-        obj.__dict__.update(cls._migrate_state(dict(raw)))
+            try:
+                raw = pickle.load(f)
+            except ModuleNotFoundError as exc:
+                if exc.name != "torch" and not (exc.name or "").startswith("torch."):
+                    raise
+                f.seek(0)
+                try:
+                    raw = cls._load_legacy_torch_pickle(f)
+                except Exception as legacy_exc:
+                    raise RuntimeError(
+                        "Failed to load a legacy PyTorch checkpoint without PyTorch installed. "
+                        "Load and re-save it once in an environment with PyTorch installed to "
+                        f"migrate it to the torch-free format ({legacy_exc})."
+                    ) from exc
+        obj.__dict__.update(cls._migrate_state(dict(raw.__dict__ if isinstance(raw, cls) else raw)))
         obj._dev_cache = None
         return obj
 

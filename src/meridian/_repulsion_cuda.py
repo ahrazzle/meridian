@@ -74,7 +74,8 @@ extern "C" __global__ void extent(const float2* y, const double* bounds,
 // multiply-adds; use exactly the same operation order as the array formula.
 extern "C" __global__ void local_fields(const unsigned char* out, float* pot,
         float* held, const float* charge, float* pot_c, float2* grad,
-        const float2* grad_c, int n, float self, float rate) {
+        const float2* grad_c, const float* box, int n, float rate) {
+    float self=box[8];
     long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=n)return;
     if(held && held[i]<0)held[i]=0;
@@ -131,7 +132,8 @@ template<int Order> __device__ __forceinline__ float smooth(float s, float inv) 
 template<int K> __device__ __forceinline__ float band(float s, float inv, float coarse) {
     return smooth<K>(s,inv) - (coarse ? smooth<K>(s,coarse) : 0.f);
 }
-extern "C" __global__ void radial(float* dst, int n, int k, float h2, float inv, float coarse) {
+extern "C" __global__ void radial(float* dst, const float* box, int n, int k) {
+    float h2=box[5], inv=box[6], coarse=box[7];
     long long p=(long long)blockIdx.x*blockDim.x+threadIdx.x;
     if (p>=(long long)n*n) return;
     int x=p/n,y=p%n;
@@ -144,13 +146,15 @@ extern "C" __global__ void spectrum(const float2* freq,const float* weight, floa
     long long p=(long long)blockIdx.x*blockDim.x+threadIdx.x;
     if(p<(long long)n*(n/2+1))out[p]=freq[p].x*weight[p/w]*weight[p%w];
 }
-extern "C" __global__ void condition(float2* freq, const float* kernel, const float* q, int n) {
+extern "C" __global__ void condition(float2* freq, const float* kernel, const float* q,
+        const float* extra, float2* target, int n) {
     int w=n;
     long long p=(long long)blockIdx.x*blockDim.x+threadIdx.x;
     if(p<(long long)n*(n/2+1)) {
         float v=kernel[p];
         if(q)v*=q[p/w]*q[p%w];
         float2 z=freq[p];freq[p]=make_float2(z.x*v,z.y*v);
+        if(extra) target[p]=make_float2(z.x*extra[p], z.y*extra[p]);
     }
 }
 __device__ __forceinline__ void spline(const float f, float* w) {
@@ -253,7 +257,8 @@ extern "C" __global__ void compact(const float2* Y,const unsigned char* out,cons
     float2 a=add?grad[i]:make_float2(0.f,0.f);
     grad[i]=make_float2(a.x+g*ih,a.y+h*ih);pot[i]=(add?pot[i]:0.f)+p;
 }
-extern "C" __global__ void gather_value(const float2* __restrict__ Y, const unsigned char* __restrict__ is_far, const float* __restrict__ box, const float* __restrict__ phi, float* __restrict__ out, const int N, const int stride, const float self, int add) {
+extern "C" __global__ void gather_value(const float2* __restrict__ Y, const unsigned char* __restrict__ is_far, const float* __restrict__ box, const float* __restrict__ phi, float* __restrict__ out, const int N, const int stride, int held, int add) {
+    float self=(held && !add) ? box[9] : 0.f;
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
     if (is_far[i]) { out[i] = 0.f; return; }
@@ -683,7 +688,7 @@ class PatchNormaliser:
         S = between.double() + 1e-12 * eye
         lhs = m + (len(B) / n) * (eye - S / S.sum(1, keepdim=True))
         if dev.type == "cpu":
-            from ._cpu import det_solve
+            from ._host.ops import det_solve
             self.mix = det_solve(lhs, m)
         else:
             self.mix = xp.linalg.solve(lhs, m)
@@ -692,6 +697,10 @@ class PatchNormaliser:
         if self.projection is not None:
             return self.projection.total(x)
         total = xp.zeros(n, device=x.device, dtype=xp.float64)
+        if not x.is_cuda:
+            from . import _host
+            if _host.run("collect_potential", (self.idx, self.B, x, total), ()):
+                return total
         for a in range(0, len(x), step):
             total.index_add_(0, self.idx[a:a + step].reshape(-1).long(), (self.B[a:a + step] * x[a:a + step, None]).reshape(-1).double())
         return total
@@ -700,7 +709,7 @@ class PatchNormaliser:
         m = self.mass
         p_vec = self._per_patch(pot, len(m)) / m
         if pot.device.type == "cpu":
-            from ._cpu import mm_bt
+            from ._host.ops import mm_bt
             mean = mm_bt(self.mix, p_vec.unsqueeze(0)).squeeze(1)
             a = (mm_bt((m / mean.clamp_min(1e-300)).unsqueeze(0), self.mix.T.contiguous()).squeeze(0) / m).float()
         else:
@@ -711,30 +720,44 @@ class PatchNormaliser:
             self.projection.spread(a, out, 0.0, 1.0)
             return out
         out = xp.empty_like(pot)
+        if not pot.is_cuda:
+            from . import _host
+            if _host.run("spread_potential", (self.idx, self.B, a, out), ()):
+                return out
         for i in range(0, len(pot), step):
             idx = self.idx[i:i + step].long()
             out[i:i + step] = (a.index_select(0, idx.reshape(-1)).view_as(idx) * self.B[i:i + step]).sum(1)
         return out
 
 
-def _box(mid, sites, h, dev):
+def _box(mid, sites, h, dev, *fields):
     anchor = struct.unpack("ff", struct.pack("ff", *mid))
     half = 0.5 * (sites - 1) * h
     local = [(m - a) - half for m, a in zip(mid, anchor)]
-    return xp.tensor([*local, h, *anchor], device=dev, dtype=xp.float32)
+    return xp.tensor([*local, h, *anchor, *fields], device=dev, dtype=xp.float32)
 
 
 class _Grid:
     """A real plane, its scalar Green function and optionally its held-count channel (CUDA)."""
 
     def __init__(self, n, dev, basis):
+        # All smaller grids can be views of the same contiguous storage.
+        # Returning from a trial or a broad scale need not replace the
+        # addresses in a captured step. The two simultaneous grids never
+        # share any mutable storage.
+        self.token = object()
+        self.capacity = n
+        self.plane = xp.empty(n*n, device=dev)
+        self.filters = [None, None]
+        self.slots = None
+        self.resize(n, basis)
+
+    def resize(self, n, basis):
         self.n = n
-        self.rho = xp.empty((n, n), device=dev)
-        # Only the two one-dimensional spline tables are immutable and
-        # independent of geometry. Share them within this solve, never
-        # a plane, a deposited mass or a box from another iteration.
+        self.rho = self.plane[:n*n].view(n, n)
+        self.kernel = self.kernel2 = None
         if n not in basis:
-            basis[n] = self._coefficients(n, dev)
+            basis[n] = self._coefficients(n, self.rho.device)
         self.weight, self.condition = basis[n]
 
     @staticmethod
@@ -746,41 +769,66 @@ class _Grid:
         condition = (35.0 / (18.0 + 16.0 * t.cos() + (2 * t).cos())).float()
         return weight, condition
 
-    def position(self, box, h, outer=0.0):
-        self.box, self.h, self.outer = box, h, outer
-        self.kernel = self.kernel2 = None
+    def position(self, mid, sites, h, outer=0.0):
+        # Each box change renews the two Green functions. Their storage,
+        # like the box address, remains valid for the life of this grid.
+        inverse = 1.0 / (_CUT * h) ** 2
+        b = min(1.0, inverse)
+        q = 1.0 - b
+        pot = b * (1.0 + q * (1.0 + q * (1.0 + q * (1.0 + q * (1.0 + q)))))
+        held = b * b * (1.0 + q * (2.0 + q * (3.0 + q * (4.0 + q * 5.0))))
+        data = _box(mid, sites, h, self.rho.device, h ** 2, inverse, outer, pot, held)
+        if self.slots is None:
+            self.slots = data
+            self.box = data[:5]
+        else:
+            self.slots.copy_(data)
+        self.stale = self.stale2 = True
 
     def _forward(self):
         return _spectrum(self.rho)
 
-    def transform(self, owner, k):
-        n = self.n
-        out = xp.empty_strided((n, n // 2 + 1), (1, n), dtype=xp.float32, device=self.rho.device)
-        args = self.rho, self.weight, out
-        scales = self.h ** 2, 1.0 / (_CUT * self.h) ** 2, self.outer
-        if xp.native():
-            from ._native.commands import emit
-            emit(_radial, args, scales, (k,))
-        else:
-            _radial(*args, *scales, k)
-        return out
+    def _storage(self, channel):
+        size = self.capacity
+        if self.filters[channel] is None:
+            self.filters[channel] = xp.empty(size * (size // 2 + 1), device=self.rho.device)
+        n, h = self.n, self.n // 2 + 1
+        return self.filters[channel][:n*h].view(h, n).T
 
-    def apply(self, owner, Y, out, charge, grad, pot, held, sorted_rows, add, value_only, keep):
+    def updates(self, count):
+        """Claim the filters to be evaluated in the next field call."""
         if self.kernel is None:
-            self.kernel = self.transform(owner, 1)
-        if held is not None and self.kernel2 is None:
-            self.kernel2 = self.transform(owner, 2)
+            self.kernel = self._storage(0)
+        if count and self.kernel2 is None:
+            self.kernel2 = self._storage(1)
+        pending = self.stale, count and self.stale2
+        self.stale = False
+        if count:
+            self.stale2 = False
+        return pending
+
+    def refresh(self, pending):
+        for k, dirty in enumerate(pending, start=1):
+            if dirty:
+                args = self.rho, self.weight, self.kernel if k == 1 else self.kernel2, self.slots
+                if xp.native():
+                    from ._native.commands import emit
+                    emit(_radial, args, static=(k,))
+                else:
+                    _radial(*args, k)
+
+    def apply(self, Y, out, charge, grad, pot, held, sorted_rows, add, value_only, keep):
+        self.refresh(self.updates(held is not None))
         S, stop = sorted_rows if sorted_rows is not None else (None, None)
-        args = (Y, out, charge, grad, pot, held, S, stop, self.box, self.rho, self.kernel,
+        args = (Y, out, charge, grad, pot, held, S, stop, self.slots, self.rho, self.kernel,
                 self.kernel2 if held is not None else None, self.condition)
-        held_0 = 0.0 if add else owner.held_0
         # A retained field must outlive the call that allocates it. Record
         # only the ordinary force updates that need no returned storage.
         if xp.native() and not value_only and not keep:
             from ._native.commands import emit
-            emit(_plane, args, (held_0,), (add, value_only, keep))
+            emit(_plane, args, static=(add, value_only, keep))
             return None
-        return _plane(*args, held_0, add, value_only, keep)
+        return _plane(*args, add, value_only, keep)
 
 
 def _spectrum(plane):
@@ -793,15 +841,15 @@ def _mesh_run(name, tensors, scalars, count):
         raise RuntimeError("CUDA kernel launch failed")
 
 
-def _radial(plane, weight, out, h2, inv, outer, k):
+def _radial(plane, weight, out, box, k):
     n = len(plane)
-    _mesh_run(b"radial", (plane,), (n, k, h2, inv, outer), n * n)
+    _mesh_run(b"radial", (plane, box), (n, k), n * n)
     spec = _spectrum(plane)
     _mesh_run(b"spectrum", (spec, weight, out), (n,), out.numel())
 
 
 def _plane(Y, out, charge, grad, pot, held, S, stop, box, plane, kernel, kernel2, condition,
-           held_0, add, value_only, keep):
+           add, value_only, keep):
     N, n = len(Y), len(plane)
     plane.zero_()
     if S is None:
@@ -809,16 +857,21 @@ def _plane(Y, out, charge, grad, pot, held, S, stop, box, plane, kernel, kernel2
     else:
         _mesh_run(b"deposit", (S, box, charge, stop, plane), (n,), N)
     spectrum = _spectrum(plane)
-    if held is not None:
-        phi = xp.fft.irfft2(spectrum * kernel2).contiguous()
-        _mesh_run(b"gather_value", (Y, out, box, phi, held), (N, n, held_0, add), N)
-        del phi
+    # Both Green functions read the same spectrum. Preserve its row-fast
+    # layout for both inverses, instead of transposing a contiguous product.
+    aux = kernel2 if held is not None else None
     data = xp.fft.irfft2(spectrum * kernel).contiguous() if keep and not value_only else None
+    temp = None if aux is None else xp.empty_strided(
+        spectrum.shape, spectrum.stride(), dtype=spectrum.dtype, device=spectrum.device)
     cond = None if value_only else condition
-    _mesh_run(b"condition", (spectrum, kernel, cond), (n,), spectrum.numel())
+    _mesh_run(b"condition", (spectrum, kernel, cond, aux, temp), (n,), spectrum.numel())
+    if temp is not None:
+        phi = xp.fft.irfft2(temp).contiguous()
+        _mesh_run(b"gather_value", (Y, out, box, phi, held), (N, n, 1, add), N)
+        del phi, temp
     phi = xp.fft.irfft2(spectrum).contiguous()
     if value_only:
-        _mesh_run(b"gather_value", (Y, out, box, phi, pot), (N, n, 0.0, add), N)
+        _mesh_run(b"gather_value", (Y, out, box, phi, pot), (N, n, 0, add), N)
         return phi
     _mesh_run(b"compact", (Y, out, box, phi, grad, pot), (N, n, add), N)
     return data
@@ -856,14 +909,18 @@ class CauchyRepulsion2D:
         self.pot = xp.empty(N, device=dev) if share is None else share.pot
         self.held = xp.empty(N, device=dev) if share is None else share.held
         self.cells = None if share is None else share.cells
-        self.box = self.count = self.fringe = self.fringe_charge = None
+        self.box = self.count = self.fringe = self.fringe_charge = self._coarse = None
         if self.is_cuda:
             self.basis = {} if share is None else share.basis
             self.pinned = grid_size is not None
             self.meshes = (1024, finest_mesh(N, "cuda")) if grid_size is None else (max(int(grid_size), _MIN_MESH),) * 2
+            self.mesh = self.coarser = self.cell_token = None
             self.for_trial = False
             self._set_mesh(self.meshes[0])
         else:
+            from ._mesh_cpu import Mesh
+            self.workspace = Mesh() if share is None else share.workspace
+            self.retained = []
             self.sizes, self.exact = (_SIZES["cpu"], True) if grid_size is None else ((max(int(grid_size), _MIN_MESH),), False)
             self.G = 0
 
@@ -875,14 +932,18 @@ class CauchyRepulsion2D:
     def _set_mesh(self, G: int) -> None:
         if self.is_cuda:
             self.G = G
-            self.mesh = self.outer = self.count = self.box = None
-            self.mesh = _Grid(2 * G, self.dev, self.basis)
+            self.outer = self.box = None
+            if self.mesh is None or self.mesh.capacity < 2 * G or self.mesh.capacity >= 4 * G:
+                self.mesh = self.coarser = self.count = self.cell_token = None
+                self.mesh = _Grid(2 * G, self.dev, self.basis)
+            elif self.mesh.n != 2 * G:
+                self.mesh.resize(2 * G, self.basis)
         else:
             self.G, self.rho, self.kernel, self.kernel2, self.count, self.box = G, None, None, None, None, None
             self.nc, self.reach, self.sharp = int(math.ceil(G / _CUT_CPU)) + 1, _CUT_CPU, 1.0 / (2.0 * _S * _S)
-            o = xp.arange(2 * G, device=self.dev, dtype=xp.float32)
-            self.offset2 = xp.where(o < G, o, o - 2 * G).square_()
-            self.sharpen = (6.0 / (4.0 + 2.0 * xp.cos(math.pi * o / G))) ** 2
+            self.offset2 = xp.arange(G + 1, device=self.dev, dtype=xp.float32).square_()
+            self.grid = G, G
+            self.origin = 0, 0
 
     def _set_box(self, lo, hi, max_far: int) -> None:
         self.max_far = max_far
@@ -906,7 +967,8 @@ class CauchyRepulsion2D:
         if self.for_trial:
             extent = w + 3.0 * t
         else:
-            w = max(width + 2.0e-3, min(w, (G - 6) / _CUT))
+            if width <= 0.94 * (G - 6) / _CUT:
+                w = max(width + 2.0e-3, min(w, (G - 6) / _CUT))
             extent = w
         self.limits = xp.tensor([[m - 0.5 * w for m in mid], [m + 0.5 * w for m in mid]], device=self.dev, dtype=xp.float64)
         n = 2 * G
@@ -920,27 +982,33 @@ class CauchyRepulsion2D:
             a *= 2
         if extent * _CUT > G - 6 and 2 * a <= G:
             H = extent / (a - guard)
-            if self.outer is None or self.outer.n != 2 * a:
-                self.outer = _Grid(2 * a, self.dev, self.basis)
-            self.outer.position(_box(mid, a, H, self.dev), H)
+            if self.coarser is None or self.coarser.capacity < 2 * a or self.coarser.capacity >= 4 * a:
+                self.outer = self.coarser = None
+                self.coarser = _Grid(2 * a, self.dev, self.basis)
+            elif self.coarser.n != 2 * a:
+                self.coarser.resize(2 * a, self.basis)
+            self.outer = self.coarser
+            self.outer.position(mid, a, H)
             h, sites, inverse = H * a / n, n, 1.0 / (_CUT * H) ** 2
         else:
             self.outer = None
             h, sites, inverse = extent / (G - 6), G, 0.0
         self.h = h
-        self.box = _box(mid, sites, h, self.dev)
-        self.mesh.position(self.box, h, inverse)
+        self.mesh.position(mid, sites, h, inverse)
+        self.box = self.mesh.box
         self.nc = int(math.ceil(sites / _CUT)) + 1
         self.near = _CUT * h > 1.0
-        b = min(1.0, 1.0 / (_CUT * h) ** 2)
-        q = 1.0 - b
-        self.pot_0 = b * (1.0 + q * (1.0 + q * (1.0 + q * (1.0 + q * (1.0 + q)))))
-        self.held_0 = b * b * (1.0 + q * (2.0 + q * (3.0 + q * (4.0 + q * 5.0))))
 
     def _outside(self, Y: xp.Tensor) -> xp.Tensor:
+        if not self.is_cuda:
+            from . import _host
+            if _host.available():
+                out = xp.empty(len(Y), dtype=xp.bool)
+                if _host.run("exterior", (Y, self.limits, out), ()):
+                    return out
         return ((Y < self.limits[0]) | (Y > self.limits[1])).any(1)
 
-    def _count_cells(self, Y: xp.Tensor, out: xp.Tensor, parts: int = 1):
+    def _cell_storage(self, parts):
         i32 = dict(dtype=xp.int32, device=self.dev)
         if self.cells is None and self.share is not None:
             self.cells = self.share.cells
@@ -951,14 +1019,21 @@ class CauchyRepulsion2D:
         if not self.is_cuda:
             if self.count is None:
                 self.count = xp.empty(self.nc * self.nc + 1, **i32)
-            self.count.zero_()
-            self._run(b"count_cells", (Y, out, self.box, self.count, *self.cells[:2]), (self.N, self.nc, self.reach))
-            return self.count
+            return self.nc
         size = parts * self.nc
         if size * size >= 1 << 31:
             raise MeshCrowdingFallback("cell table exceeds 32-bit indexing")
         if self.count is None or len(self.count) < size * size + 1:
             self.count = xp.empty(size * size + 1, **i32)
+            self.cell_token = object()
+        return size
+
+    def _count_cells(self, Y: xp.Tensor, out: xp.Tensor, parts: int = 1):
+        size = self._cell_storage(parts)
+        if not self.is_cuda:
+            self.count.zero_()
+            self._run(b"count_cells", (Y, out, self.box, self.count, *self.cells[:2]), (self.N, self.nc, self.reach))
+            return self.count
         counts = self.count[:size * size + 1].zero_()
         self._run(b"count_cells", (Y, out, self.box, counts, *self.cells[:2]), (self.N, size, _CUT / parts))
         return counts
@@ -978,7 +1053,8 @@ class CauchyRepulsion2D:
         if self.for_trial:
             extent = w + 3.0 * t
         else:
-            w = max(width + 2.0e-3, min(w, (G - 6) / _CUT))
+            if width <= 0.94 * (G - 6) / _CUT:
+                w = max(width + 2.0e-3, min(w, (G - 6) / _CUT))
             extent = w
         n = 2 * G
         guard = int(_CUT) + 2
@@ -1013,8 +1089,12 @@ class CauchyRepulsion2D:
         if not self.is_cuda:
             N, start, exact = self.N, _START["cpu"], float(self.N) ** 2
             best, n, pairs = (exact if self.exact else math.inf, 0, None, None, 0, None), 0, exact
+            tails = None
             while 2.0 * n * N < best[0] and n <= N // 64:
-                a, b = (lo, hi) if n == 0 else (Y.kthvalue(n + 1, dim=0).values.tolist(), Y.kthvalue(N - n, dim=0).values.tolist())
+                if n and tails is None:
+                    from ._mesh_cpu import tail_bounds
+                    tails = tail_bounds(Y, n, best[0])
+                a, b = (lo, hi) if n == 0 else tails[n]
                 out, worth = None, n == 0 or 2.0 * max(b[0] - a[0], b[1] - a[1]) < max(hi[0] - lo[0], hi[1] - lo[1])
                 for G in self.sizes if worth else ():
                     t_est = _transforms(G, "cpu") + 4.0 * start
@@ -1138,11 +1218,15 @@ class CauchyRepulsion2D:
         self._run(b"potential_at", (Q, self.sorted if self.near else None, charge, self.end, self.box, phi, out),
                   (len(Q), self.G, 2 * self.G, self.nc, self.reach, self.sharp, int(self.near)), (len(Q) + 255) // 256)
         if self.fringe is not None and len(self.fringe) > 0:
-            from ._kernels_cpu import add_fringe
+            from . import _host
             fc = self.fringe_charge if charged else None
-            add_fringe(Q.numpy(), self.fringe.numpy(),
-                       fc.numpy() if fc is not None else xp.empty(0, dtype=xp.float32).numpy(),
-                       out.numpy(), len(Q), len(self.fringe))
+            args = Q, self.fringe, fc, out
+            dims = len(Q), len(self.fringe)
+            if not _host.run("add_fringe", args, dims):
+                from ._kernels_cpu import add_fringe
+                add_fringe(Q.numpy(), self.fringe.numpy(),
+                           fc.numpy() if fc is not None else xp.empty(0, dtype=xp.float32).numpy(),
+                           out.numpy(), *dims)
         return out
 
     def cost(self, Q: xp.Tensor, row: xp.Tensor, own: xp.Tensor, own_c: xp.Tensor | None = None) -> xp.Tensor:
@@ -1158,43 +1242,66 @@ class CauchyRepulsion2D:
         return (0.5 * scale * (self.charge[row] * more + self._potential_at_cpu(Q, True) + oc - here_c[row])).float()
 
     def release(self) -> None:
+        if not self.is_cuda and self.retained:
+            self.workspace.recycle(self.retained)
+            # Trial fields for coarse scales do not outlive the proposal.
+            # Release their full-grid filters before the finer mesh grows.
+            if self.share is not None:
+                self.kernel = self.kernel2 = None
         self.phi = self.phi_c = self.end = self.sorted = self.sorted_charge = self.here = None
         self.fringe = self.fringe_charge = None
 
-    def _spectrum_cpu(self) -> xp.Tensor:
-        return xp.fft.fft(xp.fft.rfft(self.rho, dim=1), n=2 * self.G, dim=0)
-
-    def _values_cpu(self, spectrum: xp.Tensor) -> xp.Tensor:
-        return xp.fft.irfft(xp.fft.ifft(spectrum, dim=0)[:self.G], n=2 * self.G, dim=1)
-
-    def _transform_cpu(self, order: int) -> tuple[xp.Tensor, float]:
-        s = (self.offset2[:, None] + self.offset2[None]).mul_(self.h * self.h).add_(1.0)
-        K, at_0 = s.pow(-order), 1.0
+    def _transform_cpu(self, order: int):
+        a, at_0 = 0.0, 1.0
         if self.near:
             a = 1.0 / (2.0 * (_S * self.h) ** 2)
-            K.mul_(-xp.expm1(-a * s) if order == 1 else 1.0 - xp.exp(-a * s).mul_(1.0 + a * s))
             at_0 = -math.expm1(-a) if order == 1 else 1.0 - math.exp(-a) * (1.0 + a)
-        del s
-        K = xp.fft.rfft2(K).real.clone()
-        return K.mul_(self.sharpen[:, None]).mul_(self.sharpen[None, :self.G + 1]), at_0
 
-    def _field_cpu(self, Y, out, charge, grad, pot, held=None):
+        def sharpen(size):
+            omega = math.pi * xp.arange(size + 1, device=self.dev, dtype=xp.float32) / size
+            return ((6.0 / (4.0 + 2.0 * xp.cos(omega))) ** 2).numpy()
+
+        kernel = self.workspace.prepare(self.grid, self.offset2.numpy(), self.h, order, a,
+                                        sharpen, xp.get_num_threads())
+        return kernel, at_0
+
+    def _deposit_pair(self, Y, out, charge):
+        """The charged density can borrow the still-empty second spectrum.
+
+        Read its gradient first. That leaves both spectra free for the
+        two filters on the ordinary density, already in the first slab.
+        No pair of scatter passes or extra grid is needed.
+        """
+        from . import _host
+        if not _host.invoke("fourier_support", (), self.grid):
+            return None, None
+        rho = self.workspace.density(*self.grid)
+        other = self.workspace.density(*self.grid, slot=1)
+        args = Y, out, self.box, charge, xp.from_numpy(rho), xp.from_numpy(other)
+        if not _host.run("spread_pair", args, (self.N, 2 * self.G, *self.origin)):
+            return None, None
+        return rho, other
+
+    def _field_cpu(self, Y, out, charge, grad, pot, held=None, *, rho=None, slot=0):
         stride = 2 * self.G
-        if self.rho is None:
-            self.rho = xp.empty((self.G, stride), device=self.dev)
-        self.rho.zero_()
-        self._run(b"spread", (Y, out, self.box, charge, self.rho), (self.N, stride))
-        spectrum = self._spectrum_cpu()
-        if held is not None:
-            phi = self._values_cpu(spectrum * self.kernel2)
-            self._run(b"gather_value", (Y, out, self.box, phi, held), (self.N, stride, self.held_0))
-            del phi
-        phi = self._values_cpu(spectrum.mul_(self.kernel)).contiguous()
-        self._run(b"gather", (Y, out, self.box, phi, grad, pot), (self.N, stride))
+        if rho is None:
+            rho = self.workspace.density(*self.grid)
+            self._run(b"spread", (Y, out, self.box, charge, xp.from_numpy(rho)), (self.N, stride, *self.origin))
+        fields = self.workspace.convolve(rho, self.kernel, None if held is None else self.kernel2,
+                                         xp.get_num_threads(), slot)
+        from . import _host
+        phi = xp.from_numpy(fields[0])
+        square = xp.from_numpy(fields[1]) if held is not None else None
+        own = self.held_0 if held is not None else 0.0
+        args = Y, out, self.box, phi, grad, pot, square, held
+        if not _host.run("sample_field", args, (self.N, stride, *self.origin, own)):
+            if held is not None:
+                self._run(b"gather_value", (Y, out, self.box, square, held), (self.N, stride, own, *self.origin))
+            self._run(b"gather", (Y, out, self.box, phi, grad, pot), (self.N, stride, *self.origin))
         return phi
 
     def _field_cuda(self, Y, out, charge, grad, pot, held=None, *, sorted_rows=None, keep=False, value_only=False):
-        args = self, Y, out, charge, grad, pot, held, sorted_rows
+        args = Y, out, charge, grad, pot, held, sorted_rows
         first = self.mesh.apply(*args, 0, value_only, keep)
         second = None if self.outer is None else self.outer.apply(*args, 1, value_only, keep)
         return first, second
@@ -1250,7 +1357,7 @@ class CauchyRepulsion2D:
             self._run(b"scale_amplitude", (partial, Z, gain), (num, j, n, len(Y), s * s, w, sh2), 1)
             self._run(b"aggregate", (kernel, gain, mix), (n, j), num)
         del partial, kernel
-        self._run(b"condition", (spec, mix, None if trial else grid.condition), (n,), num)
+        self._run(b"condition", (spec, mix, None if trial else grid.condition, None, None), (n,), num)
         phi = xp.fft.irfft2(spec).contiguous()
         if trial:
             return rest, (box, phi, gain, Z)
@@ -1261,8 +1368,11 @@ class CauchyRepulsion2D:
         rest, data = self._wide(Y, scales, False)
         if data is not None:
             dest.add_(data[0], alpha=2.0 / len(Y))
-        for w, s in rest:
-            dest.add_(self(Y / s, normalised=False)[0], alpha=w / s)
+        if rest:
+            if self._coarse is None:
+                self._coarse = CauchyRepulsion2D(self.N, self.dev, grid_size=self.meshes[0], share=self)
+            for w, s in rest:
+                dest.add_(self._coarse(Y / s, normalised=False)[0], alpha=w / s)
 
     def add_scales(self, Y, scales, A, row, steps, member, first, last, change):
         rest, data = self._wide(Y, scales, True)
@@ -1290,7 +1400,8 @@ class CauchyRepulsion2D:
                 self.grad_c, self.pot_c = xp.empty_like(self.grad), xp.empty_like(self.pot)
             out = self.nobody
             if self.G or self.box is None:
-                x0, y0, x1, y1 = xp.cat([Y.amin(0), Y.amax(0)]).tolist()
+                from ._mesh_cpu import extent
+                x0, y0, x1, y1 = extent(Y)
                 if not math.isfinite(x0 + y0 + x1 + y1):
                     raise FloatingPointError("The map contains non-finite coordinates")
                 fits = self.box is not None and 1.5 * max(x1 - x0, y1 - y0) >= self.width
@@ -1301,18 +1412,45 @@ class CauchyRepulsion2D:
                     out = self._fit(Y, [x0, y0], [x1, y1])
             N, held = self.N, self.held if count else None
             charge, grad_c, pot_c, renewed, before = (self.charge, self.grad_c, self.pot_c, self.renewed, self.before) if normalised else (None,) * 5
-            self.phi = self.phi_c = self.end = self.sorted = self.sorted_charge = self.fringe = self.fringe_charge = None
+            self.release()
             if self.G:
+                from ._mesh_cpu import window
+                if keep:
+                    grid, self.origin = (self.G, self.G), (0, 0)
+                else:
+                    grid, self.origin = window(Y, None if out is self.nobody else out, self.box,
+                                               (x0, y0, x1, y1), self.G, _SIZES["cpu"])
+                if grid != self.grid:
+                    self.grid, self.kernel, self.kernel2 = grid, None, None
+                self.workspace.begin(*grid, held is not None, keep and charge is not None)
                 if self.kernel is None:
                     self.kernel, self.pot_0 = self._transform_cpu(1)
                 if count and self.kernel2 is None:
                     self.kernel2, self.held_0 = self._transform_cpu(2)
-                phi = self._field_cpu(Y, out, None, self.grad, self.pot, held)
-                self.phi, phi = phi if keep else None, None
-                if charge is not None:
+                rho = paired = None
+                if charge is not None and held is not None and not keep:
+                    rho, paired = self._deposit_pair(Y, out, charge)
+                    if paired is not None:
+                        self._field_cpu(Y, out, charge, grad_c, pot_c, rho=paired, slot=1)
+                phi = self._field_cpu(Y, out, None, self.grad, self.pot, held, rho=rho)
+                if keep:
+                    self.workspace.retain(self.retained)
+                    self.phi = phi
+                del phi
+                if charge is not None and paired is None:
                     phi = self._field_cpu(Y, out, charge, grad_c, pot_c)
-                    self.phi_c, phi = phi if keep else None, None
-            if self.near:
+                    if keep:
+                        self.workspace.retain(self.retained)
+                        self.phi_c = phi
+                    del phi
+            # Without a subsequent trial the original, unpermuted sites
+            # suffice. The direct contribution to charge * grad + grad_c
+            # goes straight to grad_c, just as in the GPU sum.
+            from . import _host
+            finished = (self.near and self.G and not keep and charge is not None
+                        and _host.run("weighted_pairs", (Y, out, self.box, charge, self.pot, held, grad_c, pot_c),
+                                      (N, self.nc, self.reach, self.sharp)))
+            if self.near and not finished:
                 if self.G:
                     self._count_cells(Y, out)
                     slot, cell, row, S = self.cells
@@ -1355,11 +1493,52 @@ class CauchyRepulsion2D:
         if normalised:
             self.charge.mul_(self.Z_charge / max(self.Z_last, 1e-300))
             self.Z_charge = self.Z_last
+        out = self.geometry(Y, keep)
+        Z_t = self.field(Y, out, count, normalised, keep, _value_only)
+        own, charge = self.pot, self.charge if normalised else None
+        self.Z = Z = float(Z_t.item())
+        if keep:
+            self.here = own, self.pot_c if normalised else None
+        if _value_only:
+            if charge is not None:
+                self.Z_last = Z
+            return None, Z_t
+        if charge is None:
+            return self.grad.mul_(2.0 / Z), Z_t
+        rep, self.Z_last = self.grad, Z
+        if renew:
+            self.charge, self.Z_charge = self.normaliser(own), Z
+        return rep, Z_t
+
+    def geometry(self, Y, keep=False):
+        """Choose a valid mesh for this map, checking real extrema on every step."""
         current = self.box is not None and self.for_trial == keep
         (x0, y0, x1, y1), out, n_far = _extent(Y, self.limits if current else None)
         if not current or 1.5 * max(x1 - x0, y1 - y0) < self.width or n_far > self.max_far:
             self.for_trial = keep
             out = self._fit(Y, [x0, y0], [x1, y1])
+        return out if self.max_far else self.nobody
+
+    def plan(self):
+        """Reserve every persistent output before the first step on a new mesh.
+
+        These tokens change whenever an allocation captured by the field
+        can change. Positions and Fourier scales live in the grids; a new
+        position alone need not invalidate a graph of the same shape.
+        """
+        sorted_ = self.near or (_PARTS * self.nc) ** 2 <= self.N
+        if sorted_:
+            self._cell_storage(_PARTS)
+        grids = (self.mesh,) if self.outer is None else (self.mesh, self.outer)
+        key = self.mesh.token, None if self.coarser is None else self.coarser.token, self.cell_token
+        return key, tuple(g.updates(True) for g in grids)
+
+    def field(self, Y, out, count, normalised, keep=False, _value_only=False, updates=()):
+        """Compute the complete CUDA field at the current position."""
+        if updates:
+            self.mesh.refresh(updates[0])
+            if self.outer is not None:
+                self.outer.refresh(updates[1])
         N, held = self.N, self.held if count else None
         charge, grad_c, pot_c = (self.charge, self.grad_c, self.pot_c) if normalised else (None, None, None)
         self.end = self.sorted_charge = None
@@ -1393,20 +1572,6 @@ class CauchyRepulsion2D:
                 self._run(b"far_on_all", (Y, far, self.grad, self.pot, held, charge, grad_c, pot_c), (N, n_far))
                 self._run(b"all_on_far", (Y, far, out, self.grad, self.pot, held, charge, grad_c, pot_c), (N, n_far), blocks=n_far)
         args = out, self.pot, held, charge, pot_c if keep else None, self.grad, None if _value_only else grad_c
-        if not _launch_ex(_BOUNDARY, b"local_fields", args, (N, self.pot_0, 1.0 / N), (N + 255) // 256, 256):
+        if not _launch_ex(_BOUNDARY, b"local_fields", (*args, self.mesh.slots), (N, 1.0 / N), (N + 255) // 256, 256):
             raise RuntimeError("CUDA kernel launch failed")
-        own = self.pot
-        Z_t = own.sum(dtype=xp.float64).clamp_min_(1e-300).reshape(1)
-        self.Z = Z = float(Z_t.item())
-        if keep:
-            self.here = own, pot_c
-        if _value_only:
-            if charge is not None:
-                self.Z_last = Z
-            return None, Z_t
-        if charge is None:
-            return self.grad.mul_(2.0 / Z), Z_t
-        rep, self.Z_last = self.grad, Z
-        if renew:
-            self.charge, self.Z_charge = self.normaliser(own), Z
-        return rep, Z_t
+        return self.pot.sum(dtype=xp.float64).clamp_min_(1e-300).reshape(1)

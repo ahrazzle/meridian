@@ -377,14 +377,19 @@ def transfer_euclidean(rows, shift, scale, device):
         return xp.empty((0, rows.shape[1]), device=device, dtype=xp.float32)
     dtype = np.float32 if rows.dtype == np.float32 else np.float64
     x = np.require(rows, dtype=dtype, requirements=["C", "W", "A"])
-    out = xp.as_tensor(x, device=device).double()
-    if shift is not None:
-        out.sub_(xp.as_tensor(shift, device=device, dtype=xp.float64))
-    if scale > 0:
-        out.div_(xp.tensor(scale, device=device, dtype=xp.float64))
-    lo, hi = xp.aminmax(out)
-    bound = xp.finfo(xp.float32).max
-    if not bool((lo >= -bound) & (hi <= bound)):
+    if xp.native():
+        from ._native.queries import transfer
+        out, invalid = transfer(x, shift, scale, device)
+    else:
+        out = xp.as_tensor(x, device=device).double()
+        if shift is not None:
+            out.sub_(xp.as_tensor(shift, device=device, dtype=xp.float64))
+        if scale > 0:
+            out.div_(xp.tensor(scale, device=device, dtype=xp.float64))
+        lo, hi = xp.aminmax(out)
+        bound = xp.finfo(xp.float32).max
+        invalid = not bool((lo >= -bound) & (hi <= bound))
+    if invalid:
         if not np.isfinite(x).all():
             raise ValueError("Input contains NaN or Inf values; clean or impute before calling fit/transform().")
         raise ValueError("Input contains NaN, Inf or values outside the normalized range.")
@@ -397,6 +402,10 @@ def transfer_reference(X: xp.Tensor, device: xp.device) -> xp.Tensor:
     ref = xp.empty((d, (n + 3) // 4 * 4), device=device, dtype=X.dtype).T
     ref[n:].zero_()
     ref = ref[:n]
+    if xp.native():
+        from ._native.reference import unpack_into
+        if unpack_into(X, ref):
+            return ref
     step = max(1, (1 << 24) // max(d, 1))
     for a in range(0, n, step):
         ref[a:a + step].copy_(X[a:a + step].to(device))
@@ -516,9 +525,14 @@ def _products(X, Q, tab, ends, k, source, ids, x2_cache=None):
 
     m, w = tab.shape
     d = X.shape[1]
-    # The driver uses a shared integer screen for dense batches. Do
-    # not build a separate float product per list for a sparse tail.
-    if (xp.native() or k > 256 or tab.numel() > (1 << 23) or not _strict_fp32_matmul(True)
+    # The driver uses a shared integer screen for dense batches up to D<=1024.
+    # For wide features (padded > 1024), use optional cuBLAS matrix products when available.
+    if xp.native():
+        from ._native import runtime as _rt
+        padded = (d + 63) // 64 * 64
+        if 128 * padded <= 1 << 17 or not _rt.has_cublas():
+            return None
+    if (k > 256 or tab.numel() > (1 << 23) or not _strict_fp32_matmul(True)
             or (d + 6) * xp.finfo(xp.float32).eps >= 1):
         return None
     # At most one matrix as large as the input, never above 512 MiB; scale the

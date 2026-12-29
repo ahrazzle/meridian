@@ -3,7 +3,7 @@ import math
 
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian import MERIDIAN
 from meridian.geodesic import compute_developable_macro_metric
@@ -423,15 +423,23 @@ def test_in_a_longer_fit_the_slow_forces_are_no_older(dev, monkeypatch):
     seen = {"order": 0, "epochs": 0}
     order, run = module.GlobalOrder.__call__, module._run
 
-    def counted_order(self, *args):
+    def counted_order(self, *args, **kwargs):
         seen["order"] += 1
-        return order(self, *args)
+        return order(self, *args, **kwargs)
 
     def counted_run(name, *args):
         seen["epochs"] += name == b"step"
         return run(name, *args)
+    from meridian._native import epochs as _ep
+    orig_solve = _ep.solve
+    def counted_solve(*args, **kwargs):
+        sched = args[15]
+        seen["epochs"] += len(sched)
+        seen["order"] += sum(1 for _, _, _, refresh, _, _ in sched if refresh)
+        return orig_solve(*args, **kwargs)
     monkeypatch.setattr(module.GlobalOrder, "__call__", counted_order)
     monkeypatch.setattr(module, "_run", counted_run)
+    monkeypatch.setattr(_ep, "solve", counted_solve)
     MERIDIAN(device=dev, seed=0, n_epochs=2800).fit(_blobs(1500)[0])
     assert seen["epochs"] > 300 and seen["epochs"] < 6 * seen["order"]
 
@@ -621,15 +629,27 @@ def test_probe_knn_finds_the_rows_of_a_lost_list(monkeypatch, dev):
     """Where two centres tie exactly, their order can differ between two calls of topk, and a list be missed."""
     import meridian._graph_cuda as G
     X = torch.randn(300, 5, device=dev, generator=torch.Generator(device=dev).manual_seed(0))
-    calls, inner = [], G.merge_rows
+    calls, inner, visit = [], G.merge_rows, G.ListSearch.merge
+    lost = []
+
+    def drop(self, Q, tab, D, I, first_id=0):
+        visit(self, Q, tab, D, I, first_id)
+        # Drop one complete list. The first pass visits just the list
+        # containing each query, whether or not list scans are fused.
+        if not lost:
+            assert tab.shape[1] == 1
+            rows = tab[:, 0] == int(self.count.argmax())
+            lost.append(int(rows.sum()))
+            D[rows], I[rows] = float("inf"), -1
 
     def merge(x, query, cand, first, D, I):
         calls.append(len(cand))
-        if len(calls) > 1:                                                              # the first list gets lost
-            inner(x, query, cand, first, D, I)
+        inner(x, query, cand, first, D, I)
+
+    monkeypatch.setattr(G.ListSearch, "merge", drop)
     monkeypatch.setattr(G, "merge_rows", merge)
     order, idx, dist, *_ = G.probe_knn(X, 256, seed=0)
-    assert calls[-1] == 300 and int(idx.min()) >= 0 and bool(torch.isfinite(dist).all())
+    assert lost[0] > 300 - 256 and calls[-1] == 300 and int(idx.min()) >= 0 and bool(torch.isfinite(dist).all())
     true = torch.cdist(X.double(), X.double()).fill_diagonal_(float("inf")).topk(256, largest=False).values
     assert torch.allclose(dist.double(), true, atol=1e-3)
 

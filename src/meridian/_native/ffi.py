@@ -103,6 +103,7 @@ cuMemFreeAsync = _bind("cuMemFreeAsync", D, P)
 cuMemGetInfo = _bind("cuMemGetInfo_v2", out=(Z, Z))
 cuMemsetD8Async = _bind("cuMemsetD8Async", D, ct.c_ubyte, Z, P)
 cuMemcpyHtoDAsync = _bind("cuMemcpyHtoDAsync_v2", D, P, Z, P)
+cuMemcpyDtoH = _bind("cuMemcpyDtoH_v2", P, D, Z)
 cuMemcpyDtoHAsync = _bind("cuMemcpyDtoHAsync_v2", P, D, Z, P)
 cuMemcpyDtoDAsync = _bind("cuMemcpyDtoDAsync_v2", D, D, Z, P)
 cuMemHostRegister = _bind("cuMemHostRegister_v2", P, Z, U)
@@ -112,6 +113,7 @@ cuModuleLoadData = _bind("cuModuleLoadData", P, out=(P,))
 cuModuleGetFunction = _bind("cuModuleGetFunction", P, ct.c_char_p, out=(P,))
 cuModuleUnload = _bind("cuModuleUnload", P)
 cuLaunchKernel = _bind("cuLaunchKernel", P, U, U, U, U, U, U, U, P, P, P)
+_raw_cuLaunchKernel = getattr(lib, "cuLaunchKernel", None) if lib is not None else None
 cuFuncSetAttribute = _bind("cuFuncSetAttribute", P, I, I)
 
 # A steady 2D step can be captured on the private non-blocking stream.

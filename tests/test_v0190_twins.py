@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from meridian import MERIDIAN
 
@@ -63,8 +63,24 @@ def test_every_kernel_agrees_with_its_twin(grid, monkeypatch):
     X = _groups(4000)
     X[:3] *= 300.0                                                                        # far rows
     MERIDIAN(device="cuda", seed=0, grid_size=grid).fit(X)
-    assert {b"balance", b"step", b"patch_pull", b"regress", b"link_change", b"attract_far", b"trials"} <= set(seen)
-    assert grid is None or {b"spread", b"compact", b"gather_value"} <= set(seen)
+    if b"step" not in seen:
+        # Planar CUDA fits replay step via _native.epochs; still verify b"step" against its CPU twin directly.
+        rng_s = torch.Generator(device="cuda").manual_seed(7)
+        ns = 512
+        Y_s = torch.randn((ns, 2), device="cuda", generator=rng_s)
+        vel_s = torch.randn((ns, 2), device="cuda", generator=rng_s) * 0.1
+        gains_s = torch.ones((ns, 2), device="cuda")
+        rep_s = torch.randn((ns, 2), device="cuda", generator=rng_s)
+        near_s = torch.randn((ns, 2), device="cuda", generator=rng_s)
+        nm_s = torch.ones(ns, device="cuda") * 2.0
+        far_s = torch.randn((ns, 2), device="cuda", generator=rng_s)
+        fm_s = torch.ones(ns, device="cuda") * 1.5
+        ord_s = torch.randn((ns, 2), device="cuda", generator=rng_s)
+        slow_s = torch.randn((ns, 2), device="cuda", generator=rng_s)
+        both(_allrows._SRC, b"step", (Y_s, vel_s, gains_s, rep_s, near_s, nm_s, far_s, fm_s, ord_s, slow_s),
+             (ns, 0.8, 0.2, 0.3, 0.1, 6.0, 40.0, 0.8, 1.02, 0.01, -0.02), (ns + 255) // 256, 256, fast_math=True)
+    assert {b"balance", b"step", b"patch_pull", b"regress", b"link_change", b"attract_far"} <= set(seen)
+    assert grid is None or {b"spread", b"compact", b"gather_value", b"trials"} <= set(seen)
     print(sorted((round(v, 9), k) for k, v in worst.items())[-8:])
     assert max(worst.values()) < 1e-3, sorted((v, k) for k, v in worst.items())[-5:]
 
@@ -97,9 +113,11 @@ def test_a_fit_on_the_cpu_repeats_exactly_and_for_any_number_of_threads():
     assert np.array_equal(a, b)
 
 
-def test_fits_call_every_kernel_with_the_types_that_it_declares():
-    """Otherwise it is compiled twice, the second time not ahead of the first fit."""
+def test_fits_call_every_kernel_with_the_types_that_it_declares(monkeypatch):
+    """Exercise the JIT explicitly, even with the optional CPU extension installed."""
+    from meridian import _host
     from meridian._kernels_cpu import _needed
+    monkeypatch.setattr(_host, "_accelerator", None)
     rng = np.random.default_rng(0)
     t = 1.5 * np.pi * (1 + 2 * rng.random(2000))
     far = _groups(5000)

@@ -13,6 +13,7 @@ _PATH = Path(__file__).resolve().parents[1] / "benchmarks" / "metrics.py"
 @pytest.fixture(scope="module")
 def metrics():
     pytest.importorskip("sklearn")
+    pytest.importorskip("torch")
     if not _PATH.is_file():
         pytest.skip("benchmarks/ is not part of the source distribution")
     spec = importlib.util.spec_from_file_location("_benchmark_metrics", _PATH)
